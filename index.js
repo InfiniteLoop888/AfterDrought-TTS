@@ -2451,10 +2451,11 @@ function scan() {
         const mesid = Number(node.closest('.mes')?.getAttribute('mesid'));
         if (patchMesText(node, mesid, chat).patched) changed = true;
     });
-    if (changed) {
-        const autoplay = playNewReply;
-        setTimeout(() => scheduleLast(autoplay), 100);
-    }
+    // 只有「刚生成完的这一楼」才顺手把语音排上。启动加载历史、切聊天、删楼、流式
+    // 输出中途引起的补画一律不派发合成请求：读者没点、也没有新回复，就不该替他去调
+    // 网关——否则一刷新就把历史里还没生成过的句子全扫一遍，白白排队占网关。
+    // 生成结束时真正的派发在 GENERATION_ENDED 里显式调用，不依赖这里。
+    if (changed && playNewReply) setTimeout(() => scheduleLast(true), 100);
     if (!generating()) playNewReply = false;
 }
 
