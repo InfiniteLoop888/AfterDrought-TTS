@@ -27,16 +27,6 @@ export const audioStore = {
         });
         return this.opening;
     },
-    async run(storeName, mode, fn) {
-        const db = await this.open();
-        if (!db) return null;
-        return new Promise((resolve, reject) => {
-            const tx = db.transaction(storeName, mode);
-            const result = fn(tx.objectStore(storeName));
-            tx.oncomplete = () => resolve(result?.result ?? result ?? null);
-            tx.onerror = () => reject(tx.error);
-        });
-    },
     async get(key) {
         const db = await this.open();
         if (!db) return null;
@@ -45,6 +35,7 @@ export const audioStore = {
             const request = tx.objectStore('audios').get(key);
             request.onsuccess = () => resolve(request.result || null);
             request.onerror = () => resolve(null);
+            tx.onabort = () => resolve(null);
         });
     },
     async put(record) {
@@ -54,7 +45,10 @@ export const audioStore = {
             const tx = db.transaction('audios', 'readwrite');
             tx.objectStore('audios').put(record);
             tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
+            tx.onerror = () => reject(tx.error || new Error('写入音频缓存失败'));
+            // 配额写满时事务走的是 abort，error 事件不一定到。只挂 onerror 的话这个 Promise 永远不结束，
+            // 上层处理 QuotaExceededError 的那段（清理旧语音 + 提示）就永远轮不到。
+            tx.onabort = () => reject(tx.error || new DOMException('写入被中止', 'AbortError'));
         });
     },
     async delete(key) {
@@ -65,6 +59,7 @@ export const audioStore = {
             tx.objectStore('audios').delete(key);
             tx.oncomplete = () => resolve();
             tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
         });
     },
     // 只要键：刷新后靠它判断「这句本机有缓存」，不用把所有 blob 读进内存。
@@ -76,6 +71,70 @@ export const audioStore = {
             const request = tx.objectStore('audios').getAllKeys();
             request.onsuccess = () => resolve(request.result || []);
             request.onerror = () => resolve([]);
+            tx.onabort = () => resolve([]);
+        });
+    },
+    // 键 + 每条字节数，用游标一条条过：启动时拿它初始化「条数 / 总大小」的内存账，
+    // 之后就不用每生成一句都把所有记录读一遍了。
+    async index() {
+        const db = await this.open();
+        if (!db) return { entries: [], bytes: 0 };
+        return new Promise((resolve) => {
+            const entries = [];
+            let bytes = 0;
+            const done = () => resolve({ entries, bytes });
+            const tx = db.transaction('audios', 'readonly');
+            const request = tx.objectStore('audios').openCursor();
+            request.onsuccess = () => {
+                const cursor = request.result;
+                if (!cursor) {
+                    done();
+                    return;
+                }
+                const size = cursor.value?.blob?.size || 0;
+                entries.push({ key: String(cursor.key), size });
+                bytes += size;
+                cursor.continue();
+            };
+            request.onerror = done;
+            tx.onabort = done;
+        });
+    },
+    // 淘汰时一次事务删完，别一条一条开。
+    async removeMany(keys) {
+        const db = await this.open();
+        const list = (keys || []).filter(Boolean);
+        if (!db || !list.length) return;
+        await new Promise((resolve) => {
+            const tx = db.transaction('audios', 'readwrite');
+            const store = tx.objectStore('audios');
+            list.forEach((key) => store.delete(key));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+        });
+    },
+    // 播放过的句子要刷新 timestamp，淘汰才是「最近最少使用」而不是先进先出。
+    // 调用方批量攒一会儿再写，这里一个事务里读完改完。
+    async touchMany(keys, timestamp = Date.now()) {
+        const db = await this.open();
+        const list = (keys || []).filter(Boolean);
+        if (!db || !list.length) return;
+        await new Promise((resolve) => {
+            const tx = db.transaction('audios', 'readwrite');
+            const store = tx.objectStore('audios');
+            list.forEach((key) => {
+                const request = store.get(key);
+                request.onsuccess = () => {
+                    const record = request.result;
+                    if (!record) return;
+                    record.timestamp = timestamp;
+                    store.put(record);
+                };
+            });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
         });
     },
     async all() {
@@ -86,6 +145,7 @@ export const audioStore = {
             const request = tx.objectStore('audios').getAll();
             request.onsuccess = () => resolve(request.result || []);
             request.onerror = () => resolve([]);
+            tx.onabort = () => resolve([]);
         });
     },
     async clear() {
@@ -96,6 +156,7 @@ export const audioStore = {
             tx.objectStore('audios').clear();
             tx.oncomplete = () => resolve();
             tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
         });
     },
     async getConfig(key) {
@@ -106,6 +167,7 @@ export const audioStore = {
             const request = tx.objectStore('configs').get(key);
             request.onsuccess = () => resolve(request.result ?? null);
             request.onerror = () => resolve(null);
+            tx.onabort = () => resolve(null);
         });
     },
     async setConfig(key, value) {
@@ -116,6 +178,7 @@ export const audioStore = {
             tx.objectStore('configs').put(value, key);
             tx.oncomplete = () => resolve();
             tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
         });
     },
 };

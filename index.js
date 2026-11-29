@@ -16,6 +16,20 @@ const STORAGE = {
     fabShow: 'tad_fab_show',
 };
 
+// 这些键改了，别的标签页要跟着刷。只认设置 JSON 的话，总开关、渲染方式、API 地址
+// 都会卡到下次刷新页面才生效。缓存目录句柄存在 IndexedDB 里，不在此列。
+const SYNCED_KEYS = new Set([
+    STORAGE.settings,
+    STORAGE.enabled,
+    STORAGE.render,
+    STORAGE.api,
+    STORAGE.token,
+    STORAGE.auto,
+    STORAGE.fab,
+    STORAGE.fabShow,
+    STORAGE.inject,
+]);
+
 const PROMPT_KEY = 'tts-afterdrought-dialogue';
 const LEGACY_API = 'http://127.0.0.1:7860';
 const DEFAULT_API = 'http://127.0.0.1:9881';
@@ -41,10 +55,16 @@ const VOICE_NODE = '[data-tad="voice"]';
 const LONG_PRESS_MS = 550;
 
 const REQUEST_TIMEOUT_MS = 120000;
+// 内存里的 blob URL 会一直占着音频数据，不设上限的话聊一晚上能涨到几百 MB。
+// 淘汰只丢内存这一份，IndexedDB 里还留着，下次播放由 ensureCachedUrl 取回来。
+const MEMORY_MAX_ITEMS = 64;
 const memory = new Map();
 // 本机缓存里有哪些 key。刷新页面后 memory 是空的，靠这份名单先画出声波，
 // 真正播放时再从 IndexedDB 取回 blob（见 ensureCachedUrl）。
 const cachedKeys = new Set();
+// 缓存的账目（条数、总字节、每条大小）常驻内存，别再每生成一句就把整库读一遍。
+const cacheStats = { count: 0, bytes: 0 };
+const cacheSizes = new Map();
 const restoring = new Map();
 const pending = new Set();
 const inflightRequests = new Map();
@@ -838,18 +858,17 @@ function voiceAttrs(speaker, emotion, text, settled) {
     // 「电话·开心」：标记词只决定播放音效，送给网关的情绪是后面的「开心」。
     const spoken = splitEmotion(emotion);
     const key = bubbleKey(speaker, spoken.emotion, text);
-    const cached = memory.get(key) || '';
     // 只要本机缓存里有这条就算就绪：刷新后立刻显示声波，点一下就能播。
     const known = isCached(key);
     const status = known ? 'ready' : (pending.has(key) ? 'queued' : 'waiting');
-    const url = cached ? ` data-audio-url="${escapeHtmlAttr(cached)}"` : '';
     const settledAttr = settled ? '' : ' data-settled="0"';
     const effectAttr = spoken.effect ? ` data-effect="${spoken.effect}"` : '';
     const effectName = spoken.effect === 'phone' ? '电话' : (spoken.effect === 'inner' ? '心声' : '');
     const shownEmotion = spoken.emotion && spoken.emotion !== 'default' ? ` · ${spoken.emotion}` : '';
     const label = `播放 ${speaker}${shownEmotion}${effectName ? `（${effectName}音效）` : ''}`;
     // 声波是 span，键盘和读屏都够不着。补上按钮语义和标签。
-    const attrs = ` role="button" tabindex="0" aria-label="${escapeHtmlAttr(label)}" data-status="${status}" data-key="${escapeHtmlAttr(key)}"${url} data-text="${escapeHtmlAttr(text)}" data-voice-name="${escapeHtmlAttr(speaker)}" data-voice-emotion="${escapeHtmlAttr(spoken.emotion)}"${effectAttr}${settledAttr}`;
+    // 播放地址不再写到 DOM 上：内存里的 blob URL 会被 LRU 回收，节点指着它就成了坏链接。
+    const attrs = ` role="button" tabindex="0" aria-label="${escapeHtmlAttr(label)}" data-status="${status}" data-key="${escapeHtmlAttr(key)}" data-text="${escapeHtmlAttr(text)}" data-voice-name="${escapeHtmlAttr(speaker)}" data-voice-emotion="${escapeHtmlAttr(spoken.emotion)}"${effectAttr}${settledAttr}`;
     return { attrs };
 }
 
@@ -960,29 +979,113 @@ function forgetVoice(key) {
     }
 }
 
+// 这句现在还要用：正在播的、合成队列里的、自动朗读排着的不回收。
+// 播放列表里还没轮到的句子不在此列——真被淘汰了，播到它时 ensureCachedUrl 会从库里取回来。
+function memoryInUse(key) {
+    if (!key) return false;
+    if (voiceEngine.currentKey === key) return true;
+    if (pending.has(key)) return true;
+    if (genQueue.some((item) => item.key === key)) return true;
+    return autoList.some((item) => item.key === key);
+}
+
+// 按插入顺序淘汰最久没动过的：越常播的句子在 Map 里越靠后。
+function trimMemory() {
+    if (memory.size <= MEMORY_MAX_ITEMS) return;
+    for (const key of [...memory.keys()]) {
+        if (memory.size <= MEMORY_MAX_ITEMS) break;
+        if (memoryInUse(key)) continue;
+        const url = memory.get(key);
+        memory.delete(key);
+        if (url) URL.revokeObjectURL(url);
+        voiceEngine.dropBlob(key);
+    }
+}
+
+function rememberMemory(key, url) {
+    if (!key || !url) return;
+    memory.delete(key);
+    memory.set(key, url);
+    trimMemory();
+}
+
+// 命中时把它挪到队尾，淘汰才不会先删常听的句子。
+function touchMemory(key) {
+    const url = memory.get(key);
+    if (!url) return '';
+    memory.delete(key);
+    memory.set(key, url);
+    return url;
+}
+
+// 一条语音从库里没了：把内存里的账同步扣掉。
+function forgetCachedStat(key) {
+    if (!key) return;
+    const size = cacheSizes.get(key) || 0;
+    cacheSizes.delete(key);
+    cachedKeys.delete(key);
+    cacheStats.bytes = Math.max(0, cacheStats.bytes - size);
+    cacheStats.count = cachedKeys.size;
+}
+
+// 一条语音写进库里：新条目加条数，覆盖写只改字节差。
+function rememberCachedStat(key, size) {
+    if (!key) return;
+    const before = cacheSizes.get(key) || 0;
+    cacheSizes.set(key, size || 0);
+    cachedKeys.add(key);
+    cacheStats.bytes = Math.max(0, cacheStats.bytes - before + (size || 0));
+    cacheStats.count = cachedKeys.size;
+}
+
 function dropCachedAudio(key) {
     const url = memory.get(key);
     if (url) URL.revokeObjectURL(url);
     memory.delete(key);
-    cachedKeys.delete(key);
+    forgetCachedStat(key);
     audioStore.delete(key);
     voiceEngine.dropBlob(key);
     forgetVoice(key);
 }
 
-// 刷新后 memory 是空的，先只把「哪些 key 本机有缓存」读出来，用来画声波。
+// 播放过的句子要刷新 timestamp，淘汰才算「最近最少使用」，否则只是先进先出。
+// 攒 5 秒批量写一次：每播一句就开一个读改写事务太亏。
+const touchedCache = new Set();
+let cacheTouchTimer = 0;
+function flushCacheTouch() {
+    if (cacheTouchTimer) clearTimeout(cacheTouchTimer);
+    cacheTouchTimer = 0;
+    const keys = [...touchedCache];
+    touchedCache.clear();
+    if (keys.length) audioStore.touchMany(keys).catch(() => { /* 刷时间戳失败不影响播放 */ });
+}
+function touchCacheTime(key) {
+    if (!key || !cachedKeys.has(key)) return;
+    touchedCache.add(key);
+    if (!cacheTouchTimer) cacheTouchTimer = setTimeout(flushCacheTouch, 5000);
+}
+
+// 刷新后 memory 是空的，先把「哪些 key 本机有缓存、各占多少」读出来：
+// 前者用来画声波，后者是缓存账目的初值。
 // 这一步没读完就排队合成就糟了：本机已经有音频的句子会被当成「没生成过」重新请求。
 let cacheReady = false;
 async function loadCachedKeys() {
     try {
-        const keys = await audioStore.keys();
+        const { entries, bytes } = await audioStore.index();
         cachedKeys.clear();
-        keys.forEach((key) => cachedKeys.add(String(key)));
+        cacheSizes.clear();
+        entries.forEach(({ key, size }) => {
+            cachedKeys.add(key);
+            cacheSizes.set(key, size);
+        });
+        cacheStats.count = cachedKeys.size;
+        cacheStats.bytes = bytes;
     } catch {
         /* 缓存读不出来就当全是没生成的，照旧重扫 */
     } finally {
         cacheReady = true;
         paintCachedStatus();
+        refreshCacheCount();
     }
 }
 
@@ -993,23 +1096,26 @@ function isCached(key) {
 // 刷新后第一次点：把 blob 从 IndexedDB 取回来，换成能播的 blob URL。
 async function ensureCachedUrl(key) {
     if (!key) return '';
-    const url = memory.get(key);
+    const url = touchMemory(key);
     if (url) return url;
     if (restoring.has(key)) return restoring.get(key);
     const task = audioStore.get(key).then((record) => {
         if (!record?.blob) {
             // 名单里有、库里没了（被淘汰或手动清过）：退回未生成，再点一次就走正常生成。
-            cachedKeys.delete(key);
-            bubblesByKey(key).forEach((node) => {
-                node.dataset.status = 'waiting';
-                node.removeAttribute('data-audio-url');
-                node.classList.remove('loading', 'playing', 'paused', 'played', 'error');
-            });
+            forgetCachedStat(key);
+            // 正排着合成时不要退回 waiting，那样气泡会在「排队中 / 生成中」之间闪一下。
+            if (!pending.has(key)) {
+                bubblesByKey(key).forEach((node) => {
+                    node.dataset.status = 'waiting';
+                    node.removeAttribute('data-audio-url');
+                    node.classList.remove('loading', 'playing', 'paused', 'played', 'error');
+                });
+            }
             notifyQueueChange();
             return '';
         }
         const next = URL.createObjectURL(record.blob);
-        memory.set(key, next);
+        rememberMemory(key, next);
         voiceEngine.setBlob(key, record.blob);
         markReady(key, next);
         return next;
@@ -1338,21 +1444,35 @@ async function pruneAudioStore(force = false) {
     const now = Date.now();
     if (!force && now - cachePruneAt < 30000) return 0;
     cachePruneAt = now;
+    // 账目已经记在内存里：没超上限就别去把整库读一遍。
+    if (!force && cacheStats.count <= CACHE_MAX_ITEMS && cacheStats.bytes <= CACHE_MAX_BYTES) return 0;
     const items = await audioStore.all();
     let total = items.reduce((sum, item) => sum + (item?.blob?.size || 0), 0);
-    if (items.length <= CACHE_MAX_ITEMS && total <= CACHE_MAX_BYTES) return 0;
-    items.sort((a, b) => (a?.timestamp || 0) - (b?.timestamp || 0));
-    let removed = 0;
-    for (const item of items) {
-        if (items.length - removed <= CACHE_MAX_ITEMS && total <= CACHE_MAX_BYTES) break;
-        if (!item?.key || memory.has(item.key)) continue;
-        total -= item?.blob?.size || 0;
-        removed += 1;
-        cachedKeys.delete(item.key);
-        await audioStore.delete(item.key);
+    if (items.length <= CACHE_MAX_ITEMS && total <= CACHE_MAX_BYTES) {
+        // 内存账和库对不上（比如别的标签页动过），按库里的实际数字校正一次。
+        cacheStats.count = items.length;
+        cacheStats.bytes = total;
+        refreshCacheCount();
+        return 0;
     }
-    if (removed) refreshCacheCount();
-    return removed;
+    items.sort((a, b) => (a?.timestamp || 0) - (b?.timestamp || 0));
+    let left = total;
+    let removed = 0;
+    const keys = [];
+    for (const item of items) {
+        if (items.length - removed <= CACHE_MAX_ITEMS && left <= CACHE_MAX_BYTES) break;
+        if (!item?.key || memory.has(item.key)) continue;
+        left -= item?.blob?.size || 0;
+        removed += 1;
+        keys.push(item.key);
+    }
+    // 一次事务删完，别一条一条开；删完再把账目同步扣掉。
+    if (keys.length) {
+        await audioStore.removeMany(keys);
+        keys.forEach(forgetCachedStat);
+        refreshCacheCount();
+    }
+    return keys.length;
 }
 
 let folderHandle = null;
@@ -1450,6 +1570,20 @@ function tooLongError(error) {
     return TOO_LONG_WORDS.test(String(error?.message || ''));
 }
 
+// 429/503 常带 Retry-After（秒数或 HTTP 日期）：照着它等，别自顾自指数退避。
+// 上限 30 秒——网关给个几百秒的值也不该把整条队列晾在那儿。
+const RETRY_MAX_WAIT_MS = 30000;
+function retryDelay(error, attempt) {
+    const raw = String(error?.retryAfter || '').trim();
+    if (raw) {
+        const seconds = Number(raw);
+        if (Number.isFinite(seconds) && seconds > 0) return Math.min(RETRY_MAX_WAIT_MS, seconds * 1000);
+        const at = Date.parse(raw);
+        if (!Number.isNaN(at)) return Math.min(RETRY_MAX_WAIT_MS, Math.max(500, at - Date.now()));
+    }
+    return 600 * 2 ** attempt;
+}
+
 async function fetchAudio(segment) {
     const signal = speechAbort.signal;
     if (signal.aborted) throw new DOMException('已取消', 'AbortError');
@@ -1467,7 +1601,7 @@ async function fetchAudio(segment) {
             if (parts) return fetchSplitAudio(segment, parts);
             // 只对网关抖动/排队类状态码退避重试，参数错误重试也没用。
             if (!RETRY_STATUS.has(error?.status) || attempt === MAX_ATTEMPTS - 1) throw error;
-            await new Promise((resolve) => setTimeout(resolve, 600 * 2 ** attempt));
+            await new Promise((resolve) => setTimeout(resolve, retryDelay(error, attempt)));
         }
     }
     throw lastError || new Error('语音生成失败');
@@ -1509,7 +1643,9 @@ async function fetchAudioOnce(segment, signal) {
     }, timeout);
     inflightRequests.set(segment.key, request);
     try {
-        return await requestAudio(segment, request.requestId, controller.signal);
+        // 整个 request 一起传下去：会话 ID 只在这里取一次，中途切了聊天也不会让
+        // 后面重试、取消跑到另一个会话去。
+        return await requestAudio(segment, request, controller.signal);
     } catch (error) {
         if (timedOut) {
             cancelRemote([request]);
@@ -1542,12 +1678,12 @@ function spaceAudioTags(text) {
         .trim();
 }
 
-async function requestAudio(segment, requestId, signal) {
+async function requestAudio(segment, request, signal) {
     // 语气提示也是中文写的，连字符按同一条规则清：中文之间直接连上，其余换空格。
     const preset = segment.emotion && segment.emotion !== 'default' ? stripDashes(segment.emotion) : null;
     const body = {
-        request_id: requestId,
-        session_id: sessionId(),
+        request_id: request.requestId,
+        session_id: request.sessionId,
         character_id: segment.speaker,
         emotion: { type: 'vector', preset, vector: null, weight: null },
         text: spaceAudioTags(segment.text),
@@ -1567,12 +1703,15 @@ async function requestAudio(segment, requestId, signal) {
     }
     const skipHeader = response.headers.get('x-tts-skip');
     const type = response.headers.get('content-type') || '';
+    // 429/503 常带 Retry-After：网关自己说了什么时候再来，重试就按它说的等。
+    const retryAfter = response.headers.get('retry-after') || '';
     if (response.ok && (skipHeader === 'missing_character' || type.includes('json'))) {
         const data = await response.json().catch(() => ({}));
         if (data && data.skip === 'missing_character') throw new SkipVoice(data.detail || '未找到角色');
         const failure = new Error((data && (data.detail || data.error)) || '语音生成失败');
         failure.status = response.status;
         failure.code = String(data?.code || data?.error_code || '');
+        failure.retryAfter = retryAfter;
         throw failure;
     }
     if (!response.ok) {
@@ -1588,6 +1727,7 @@ async function requestAudio(segment, requestId, signal) {
         const failure = new Error(detail);
         failure.status = response.status;
         failure.code = code;
+        failure.retryAfter = retryAfter;
         throw failure;
     }
     const blob = await response.blob();
@@ -1606,9 +1746,8 @@ async function storeAudio(segment, blob) {
     if (segment.cache === false) return url;
     const previous = memory.get(segment.key);
     if (previous && previous !== url) URL.revokeObjectURL(previous);
-    memory.set(segment.key, url);
+    rememberMemory(segment.key, url);
     voiceEngine.setBlob(segment.key, blob);
-    cachedKeys.add(segment.key);
     audioStore.put({
         key: segment.key,
         blob,
@@ -1617,7 +1756,11 @@ async function storeAudio(segment, blob) {
         effect: segment.effect || '',
         text: segment.text,
         timestamp: Date.now(),
-    }).then(() => pruneAudioStore()).catch(async (error) => {
+    }).then(() => {
+        rememberCachedStat(segment.key, blob.size);
+        refreshCacheCount();
+        pruneAudioStore();
+    }).catch(async (error) => {
         if (error?.name === 'QuotaExceededError') {
             const removed = await pruneAudioStore(true);
             notify('warning', removed
@@ -1625,12 +1768,13 @@ async function storeAudio(segment, blob) {
                 : '浏览器存储已满，本次语音没有写入缓存');
         }
     });
-    refreshCacheCount();
     return url;
 }
 
 async function playUrl(url, key = '', effect = '') {
     if (!url) return;
+    // 播到它就说明这句还在用：把淘汰顺序往后挪一位。
+    touchCacheTime(key);
     let handled = false;
     try {
         handled = await voiceEngine.play(url, key || url, { effect: effectsEnabled() ? effect : '' });
@@ -1642,6 +1786,8 @@ async function playUrl(url, key = '', effect = '') {
     if (audio) audio.pause();
     const next = new Audio(url);
     next.playbackRate = voiceEngine.rate;
+    // 走 <audio> 时音量由元素自己管，不设的话设置面板里的音量对这条路径完全无效。
+    next.volume = voiceEngine.volume;
     next.addEventListener('timeupdate', () => {
         const duration = Number.isFinite(next.duration) ? next.duration : 0;
         paintProgress({
@@ -1664,8 +1810,16 @@ async function playUrl(url, key = '', effect = '') {
     });
 }
 
+// key 里有换行和引号（由角色/情绪/台词拼出来），必须转义后当选择器用。
+function cssEscape(value) {
+    const text = String(value ?? '');
+    return globalThis.CSS?.escape ? CSS.escape(text) : text.replace(/["\\]/g, '\\$&');
+}
+
 function bubblesByKey(key) {
-    return [...document.querySelectorAll(`#chat ${VOICE_NODE}`)].filter((btn) => btn.dataset.key === key);
+    if (!key) return [];
+    // 直接按 data-key 查，不再「先取全部语音控件再过滤」：这句在合成、播放、补状态里被调得很频繁。
+    return [...document.querySelectorAll(`#chat ${VOICE_NODE}[data-key="${cssEscape(key)}"]`)];
 }
 
 function effectOfKey(key) {
@@ -1881,7 +2035,8 @@ function markPlayed(track) {
 function markReady(key, url) {
     bubblesByKey(key).forEach((node) => {
         node.dataset.status = 'ready';
-        node.dataset.audioUrl = url;
+        // 播放地址只留在 memory 里，节点上不存——旧版本渲染的节点上可能还挂着，顺手清掉。
+        delete node.dataset.audioUrl;
         node.classList.remove('loading', 'error');
         node.classList.toggle('played', playedKeys.has(key));
         delete node.dataset.fresh;
@@ -1923,13 +2078,11 @@ function enqueueSegment(segment) {
     markQueued(key);
     genQueue.push(segment);
     if (!segment.fresh) {
-        audioStore.get(key).then((record) => {
-            if (generation.aborted || !record?.blob || !pending.has(key)) return;
+        // 和 ensureCachedUrl 走同一条路：同一句并发取回时只建一个 blob URL，不会有孤儿 URL 漏着不释放。
+        ensureCachedUrl(key).then((url) => {
+            if (generation.aborted || !url || !pending.has(key)) return;
             const index = genQueue.findIndex((item) => item.key === key);
             if (index >= 0) genQueue.splice(index, 1);
-            const url = URL.createObjectURL(record.blob);
-            memory.set(key, url);
-            voiceEngine.setBlob(key, record.blob);
             pending.delete(key);
             markReady(key, url);
             considerDrain();
@@ -1951,8 +2104,8 @@ function revealNode(node) {
 
 async function playBubble(btn) {
     const key = btn?.dataset.key;
-    let url = btn?.dataset.audioUrl || memory.get(key);
-    // 刷新后内存里没有 blob URL：本机缓存里有的先取回来，第一次点就直接播。
+    // 播放地址只从 memory 取；刷新后、或这句被 LRU 收回时，由 ensureCachedUrl 从 IndexedDB 取回来。
+    let url = touchMemory(key);
     if (!url) url = await ensureCachedUrl(key);
     if (!url) return;
     // 点正在播的这句 → 暂停；点暂停的这句 → 接着播，不再从头开始。
@@ -2249,8 +2402,8 @@ function scheduleLast(autoplay) {
     if (!last) return;
     last.querySelectorAll(VOICE_NODE).forEach((btn) => {
         if (btn.dataset.settled === '0') return;
-        // 刷新后「本机有缓存」的气泡状态是 ready 但没有 URL，自动朗读要主动取回来排在后面。
-        if (btn.dataset.status === 'ready' && !btn.dataset.audioUrl) {
+        // 「本机有缓存」但内存里没有 URL（刷新后、或被 LRU 收回）：自动朗读要主动取回来排在后面。
+        if (btn.dataset.status === 'ready' && !memory.has(btn.dataset.key)) {
             if (!autoplay) return;
             btn.dataset.autoplay = '1';
             enqueueSegment(segmentFromButton(btn, true));
@@ -2491,10 +2644,11 @@ function widenToTranslation(full, index, length, translation) {
     return { start, end };
 }
 
-function patchLineNode(root, line) {
+// index 是调用方拼好的全文（{ full, spans }），省掉「每行都重拼一次整楼文本」。
+function patchLineNode(root, line, index) {
     const pattern = needlePattern(lineNeedle(line));
     if (!pattern) return false;
-    const { full, spans } = textIndex(root);
+    const { full, spans } = index || textIndex(root);
     const match = pattern.exec(full);
     if (!match) return false;
     const { start, end } = widenToTranslation(full, match.index, match[0].length, line.translation);
@@ -2523,18 +2677,31 @@ function patchMesText(text, id, chat) {
     // 酒馆流式输出时会反复重写同一个 .mes_text 的 innerHTML（元素本身不换），dataset 却留了下来：
     // 只认 dataset 的话，生成完那一次重写就永远补不回来，要刷新页面才看得到气泡。
     // 所以按「上次画完时的文字长度」核对：长度变了说明正文被重写过，得重新补。
-    if (text.dataset.tadRender === 'patch' && Number(text.dataset.tadLen) === text.textContent.length) return result;
+    // miss 也照样记账：一处都没补上的楼层如果不记，每次 DOM 变动都要把它重新解析、匹配一遍。
+    const rendered = text.dataset.tadRender;
+    if ((rendered === 'patch' || rendered === 'miss')
+        && Number(text.dataset.tadLen) === text.textContent.length) return result;
     const entry = Number.isInteger(id) ? chat?.[id] : null;
     const raw = rawOf(entry);
     if (!looksLikeVoice(raw)) return result;
     const { lines } = parseDialogueLines(raw, { format: voiceFormat() });
     if (!lines.length) return result;
+    // 全文只在开始时拼一次；插进控件后偏移全变了，那之后才重拼。
+    let index = null;
     for (const line of lines) {
-        if (patchLineNode(text, line)) result.patched += 1;
-        else result.missed += 1;
+        if (!index) index = textIndex(text);
+        if (patchLineNode(text, line, index)) {
+            result.patched += 1;
+            index = null;
+        } else {
+            result.missed += 1;
+        }
     }
     if (result.patched) {
         text.dataset.tadRender = 'patch';
+        text.dataset.tadLen = String(text.textContent.length);
+    } else if (result.missed) {
+        text.dataset.tadRender = 'miss';
         text.dataset.tadLen = String(text.textContent.length);
     }
     return result;
@@ -2656,7 +2823,8 @@ async function sniffAudioExt(blob) {
 }
 
 async function downloadBubble(btn) {
-    const url = btn?.dataset.audioUrl || await ensureCachedUrl(btn?.dataset.key);
+    const key = btn?.dataset.key;
+    const url = touchMemory(key) || await ensureCachedUrl(key);
     if (!url) return;
     const speaker = btn.dataset.voiceName || 'voice';
     let blob = null;
@@ -2830,11 +2998,32 @@ function refreshRenderedMessages({ drawPlain = false } = {}) {
 
 // 0ms 去抖等于每个 DOM 变更都扫全页。给渲染留一点合并窗口，流式输出时更明显。
 const SCAN_DEBOUNCE_MS = 120;
+// 纯去抖在流式输出里永远等不到空档：酒馆一路在改 DOM，计时器被不停重置，scan 要等生成结束才跑，
+// 「边生成边合成」等于没开。所以再加一个最长等待：连续变动时也至少这么久扫一次。
+const SCAN_MAX_WAIT_MS = 400;
+let scanFirstAt = 0;
+
+function runScheduledScan() {
+    // 先清账再扫：scan 自己会改 DOM，不能让它把这轮当成新的变动算进去，否则会变成每帧一扫。
+    scanTimer = 0;
+    scanFirstAt = 0;
+    scan();
+}
 
 function scheduleScan() {
     if (refreshing || !enabled()) return;
     clearTimeout(scanTimer);
-    scanTimer = setTimeout(() => scan(), SCAN_DEBOUNCE_MS);
+    // 最长等待只在流式输出里用得上：那时 DOM 一直在变，纯去抖永远等不到空档。
+    // 平时变动是零星的，保持原来的纯去抖，不必平白多扫。
+    if (!replyStreaming()) {
+        scanFirstAt = 0;
+        scanTimer = setTimeout(runScheduledScan, SCAN_DEBOUNCE_MS);
+        return;
+    }
+    const now = Date.now();
+    if (!scanFirstAt) scanFirstAt = now;
+    const wait = Math.min(SCAN_DEBOUNCE_MS, Math.max(0, scanFirstAt + SCAN_MAX_WAIT_MS - now));
+    scanTimer = setTimeout(runScheduledScan, wait);
 }
 
 function paintControls() {
@@ -2866,6 +3055,7 @@ function paintControls() {
     setValue('buffer', settings.playback.bufferSize || 5);
     setValue('volume', settings.playback.volume ?? 1);
     voiceEngine.setVolume(settings.playback.volume ?? 1);
+    if (audio) audio.volume = voiceEngine.volume;
     setValue('rate', settings.playback.rate ?? 1);
     voiceEngine.setRate(settings.playback.rate ?? 1);
     setValue('follow', settings.playback.follow !== false);
@@ -3021,21 +3211,22 @@ function renderRegexLists(root = document) {
     });
 }
 
-function cacheNote(text, level = 'success') {
+// silent 只写面板那一行，不弹通知：导出进度每写完一个文件就刷一次，弹通知会刷屏。
+function cacheNote(text, level = 'success', silent = false) {
     document.querySelectorAll('[data-tad="cache-note"]').forEach((node) => {
         node.textContent = text;
     });
-    notify(level, text);
+    if (!silent) notify(level, text);
 }
 
-async function refreshCacheCount() {
-    const list = await audioStore.all();
-    const bytes = list.reduce((sum, item) => sum + (item?.blob?.size || 0), 0);
+// 只画内存里的账，不再读库：每生成一句都要刷一次，去 all() 一遍太贵。
+function refreshCacheCount() {
+    const bytes = cacheStats.bytes;
     const size = bytes >= 1024 * 1024
         ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
         : `${Math.round(bytes / 1024)} KB`;
     document.querySelectorAll('[data-tad="cache-count"]').forEach((node) => {
-        node.textContent = `${list.length} 条 · ${size}`;
+        node.textContent = `${cacheStats.count} 条 · ${size}`;
     });
 }
 
@@ -3076,6 +3267,19 @@ async function shortHash(text) {
     return [...new Uint8Array(digest)].slice(0, 4).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+// 目录里已经有这个文件，但长度对不上（重新生成过）→ 还是要覆盖。
+// 只看文件名的话，重新生成的句子会一直导出成旧音频。
+// 不用 timestamp 判断：播放会刷新它（那是给淘汰用的），常听的句子就会被无谓地重写。
+async function exportedFileIsStale(name, blob) {
+    try {
+        const handle = await folderHandle.getFileHandle(name);
+        const file = await handle.getFile();
+        return file.size !== blob.size;
+    } catch {
+        return true;
+    }
+}
+
 async function exportCache() {
     if (!folderHandle) {
         cacheNote('先选择一个本地目录', 'warning');
@@ -3086,32 +3290,48 @@ async function exportCache() {
         return;
     }
     try {
-    const items = await audioStore.all();
-    const manifest = [];
-    for (const item of items) {
-        if (!item?.blob || !item.key) continue;
-        // 按真实编码命名，wav/mp3/ogg 各归各位。
-        const ext = (await sniffAudioExt(item.blob)) || 'wav';
-        const file = `[${safeFilePart(item.speaker)}]_[${safeFilePart(item.emotion || 'default')}]_${safeFilePart(item.text)}_${await shortHash(item.key)}.${ext}`;
-        const handle = await folderHandle.getFileHandle(file, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(item.blob);
+        const items = (await audioStore.all()).filter((item) => item?.blob && item.key);
+        // 目录里已经有的文件先列出来，后面逐条判断要不要重写：几百条缓存每次全量写一遍太慢。
+        const existing = new Set();
+        try {
+            for await (const [name, handle] of folderHandle.entries()) {
+                if (handle.kind === 'file') existing.add(name);
+            }
+        } catch { /* 读不到目录就按全是新的处理 */ }
+        const manifest = [];
+        let written = 0;
+        let done = 0;
+        for (const item of items) {
+            // 按真实编码命名，wav/mp3/ogg 各归各位。
+            const ext = (await sniffAudioExt(item.blob)) || 'wav';
+            const file = `[${safeFilePart(item.speaker)}]_[${safeFilePart(item.emotion || 'default')}]_${safeFilePart(item.text)}_${await shortHash(item.key)}.${ext}`;
+            manifest.push({
+                key: item.key,
+                speaker: item.speaker,
+                emotion: item.emotion || 'default',
+                effect: item.effect || '',
+                text: item.text,
+                file,
+                ext,
+            });
+            const skip = existing.has(file) && !await exportedFileIsStale(file, item.blob);
+            if (!skip) {
+                const handle = await folderHandle.getFileHandle(file, { create: true });
+                const writable = await handle.createWritable();
+                await writable.write(item.blob);
+                await writable.close();
+                written += 1;
+            }
+            done += 1;
+            cacheNote(`正在导出 ${done}/${items.length}`, 'info', true);
+        }
+        const manifestHandle = await folderHandle.getFileHandle('afterdrought-tts.json', { create: true });
+        const writable = await manifestHandle.createWritable();
+        await writable.write(JSON.stringify({ version: 1, items: manifest }, null, 2));
         await writable.close();
-        manifest.push({
-            key: item.key,
-            speaker: item.speaker,
-            emotion: item.emotion || 'default',
-            effect: item.effect || '',
-            text: item.text,
-            file,
-            ext,
-        });
-    }
-    const manifestHandle = await folderHandle.getFileHandle('afterdrought-tts.json', { create: true });
-    const writable = await manifestHandle.createWritable();
-    await writable.write(JSON.stringify({ version: 1, items: manifest }, null, 2));
-    await writable.close();
-    cacheNote(`已导出 ${manifest.length} 条语音`);
+        cacheNote(written === manifest.length
+            ? `已导出 ${manifest.length} 条语音`
+            : `已导出 ${manifest.length} 条语音（新写 ${written} 条，其余已存在，未重写）`);
     } catch (error) {
         cacheNote(error?.message || '导出失败', 'error');
     }
@@ -3146,6 +3366,8 @@ async function importCache() {
                 text: item.text,
                 timestamp: Date.now(),
             });
+            // 清单分支也要记账：少了这一句，导进来的句子要刷新页面才变成就绪。
+            rememberCachedStat(item.key, file.size);
             seen.add(item.file);
             imported += 1;
         }
@@ -3181,11 +3403,13 @@ async function importCache() {
             text,
             timestamp: Date.now(),
         });
-        cachedKeys.add(key);
+        rememberCachedStat(key, file.size);
         imported += 1;
     }
+    // 导入的目录可能比本地配额大：先按上限淘汰一轮，别让后续合成全撞在 QuotaExceededError 上。
+    if (imported) await pruneAudioStore();
     paintCachedStatus();
-    await refreshCacheCount();
+    refreshCacheCount();
     cacheNote(imported ? `已导入 ${imported} 条语音` : '目录里没有可导入的语音', imported ? 'success' : 'warning');
     } catch (error) {
         cacheNote(error?.message || '导入失败', 'error');
@@ -3199,6 +3423,10 @@ async function clearAudioCache() {
     for (const url of memory.values()) URL.revokeObjectURL(url);
     memory.clear();
     cachedKeys.clear();
+    cacheSizes.clear();
+    cacheStats.count = 0;
+    cacheStats.bytes = 0;
+    touchedCache.clear();
     playedKeys.clear();
     // 内存里的 blob URL 已经失效，气泡要退回「未生成」状态，否则点开是坏链接。
     document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
@@ -3207,7 +3435,7 @@ async function clearAudioCache() {
         node.classList.remove('loading', 'playing', 'paused', 'played', 'error');
         delete node.dataset.autoplay;
     });
-    await refreshCacheCount();
+    refreshCacheCount();
     cacheNote('语音缓存已清空');
 }
 
@@ -3484,7 +3712,11 @@ function playbackModule() {
     volume.step = '0.05';
     volume.dataset.tad = 'volume';
     volumeLabel.append(volume);
-    volume.addEventListener('input', () => voiceEngine.setVolume(Number(volume.value)));
+    volume.addEventListener('input', () => {
+        voiceEngine.setVolume(Number(volume.value));
+        // 正在用 <audio> 兜底播放时，WebAudio 的音量管不到它，得单独同步一下。
+        if (audio) audio.volume = voiceEngine.volume;
+    });
     volume.addEventListener('change', () => commitSettings({ playback: { volume: Math.max(0, Math.min(1, Number(volume.value))) } }));
 
     const rateLabel = document.createElement('label');
@@ -3911,10 +4143,17 @@ function init() {
     }
     // 正文渲染不能等界面搭完：搭界面哪一步抛错，后面的钩子就装上不去，读者只会看到剥了标签的正文。
     ensureFormatterHooks();
-    applyDialoguePrompt();
     if (enabled()) {
-        loadEmotionNames();
+        // 情绪表决定提示词里列哪些词：先把它取回来再注入，第一次生成就用对词表。
+        // 但网关没响应时提示词不能一直缺着——最多等 3 秒，之后先按内置短表注入，
+        // 情绪表真回来了 loadEmotionNames 内部还会再注入一次。
+        const emotionReady = loadEmotionNames().catch(() => {});
+        Promise.race([emotionReady, new Promise((resolve) => setTimeout(resolve, 3000))])
+            .finally(applyDialoguePrompt)
+            .catch(() => { /* 注入失败不影响别的初始化 */ });
         loadGatewayCharacters();
+    } else {
+        applyDialoguePrompt();
     }
     watchGatewayCharacters();
     restoreFolder();
@@ -3933,11 +4172,20 @@ function init() {
     // 播放进度统一走这一个回调：播放条进度、当前句高亮都从这里来。
     voiceEngine.onProgress = paintProgress;
     // 设置在内存里留了一份，别的标签页改了之后要跟着失效。
+    // key 为 null 表示 localStorage 被整体清空，这种也得跟着刷。
     window.addEventListener('storage', (event) => {
-        if (event.key && event.key !== STORAGE.settings) return;
+        const key = event.key;
+        if (key && !SYNCED_KEYS.has(key)) return;
         resetSettingsCache();
         paintControls();
         applyDialoguePrompt();
+        // 总开关 / 渲染方式变了，页面上的气泡还是旧形态：按新设置就地重画一遍。
+        if (!key || key === STORAGE.enabled || key === STORAGE.render) refreshRenderedMessages();
+        // 换了网关地址或令牌，角色表和连通状态都得重新问一次。
+        if (!key || key === STORAGE.api || key === STORAGE.token) {
+            loadGatewayCharacters();
+            refreshStatus();
+        }
     });
     // 关页面/切后台被杀时，网关那边的合成任务还挂着。走 keepalive 一起撤掉。
     window.addEventListener('pagehide', () => {
@@ -3945,7 +4193,18 @@ function init() {
         inflightRequests.clear();
         cancelRemote(stale);
         speechAbort.abort();
+        // 还没攒够 5 秒的播放时间戳先写掉，别让「常听的句子」在下次启动时被当成旧的删掉。
+        flushCacheTouch();
     });
+    // 移动端（尤其 iOS）只认用户手势里的 AudioContext：点一下/按一下就把上下文启动起来，
+    // 否则自动朗读时上下文还挂着，既出不了声、又会把整条队列卡在等 onended 上。
+    // 不摘监听：切后台再回来上下文会重新挂起，每次手势都试一次，代价只是一次状态判断。
+    const unlockVoice = () => {
+        // 总开关关着就别去建音频上下文。
+        if (enabled()) voiceEngine.unlock();
+    };
+    document.addEventListener('pointerdown', unlockVoice, true);
+    document.addEventListener('keydown', unlockVoice, true);
     // 只盯聊天区：自己写播放条、设置面板不该触发全量扫描。
     // patch 本身是幂等的（楼里有控件就短路），所以就算自己画的控件引发一轮扫描也不会再改 DOM。
     const observer = new MutationObserver((mutations) => {

@@ -115,6 +115,8 @@ export class VoiceEngine {
         this.sequence = 0;
         this.clock = null;
         this.tailTimer = 0;
+        // 上一次因为上下文没起来而退回 <audio>：在重新拿到用户手势之前，别再每句都白等一次。
+        this.needsGesture = false;
         // 播放进度回调（字幕条 / 逐句高亮用），由调用方挂。
         this.onProgress = null;
     }
@@ -135,6 +137,19 @@ export class VoiceEngine {
         }
         if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => { /* 需要用户手势 */ });
         return this.ctx;
+    }
+
+    // 移动端（尤其 iOS）只允许在用户手势里启动 AudioContext。第一次点击/按键时先建好并 resume，
+    // 之后自动朗读没有手势也有机会出声。返回是否已经真正在跑。
+    unlock() {
+        if (!this.supported) return false;
+        const ctx = this.context();
+        if (!ctx) return false;
+        if (ctx.state !== 'running' && typeof ctx.resume === 'function') {
+            ctx.resume().catch(() => { /* 这一次手势里也没救回来，等下一次 */ });
+        }
+        if (ctx.state === 'running') this.needsGesture = false;
+        return ctx.state === 'running';
     }
 
     setVolume(value) {
@@ -300,6 +315,25 @@ export class VoiceEngine {
         if (!buffer) return false;
         // 解码期间用户已经切歌/停止，就别再放了。
         if (seq !== this.sequence) return true;
+        // 上下文还挂着（移动端没拿到手势）：这里再 resume 一次，仍起不来就交回 <audio>。
+        // 不交回去的话 source 永远不前进、onended 不触发，播放 Promise 不返回，整条队列卡死在这一句。
+        const ctx = this.context();
+        if (ctx && ctx.state !== 'running') {
+            // 已经确认过拿不到手势：直接退回 <audio>，不必每句都再等一次超时。
+            if (this.needsGesture) return false;
+            try {
+                // 没有手势时 resume 可能被拒绝，也可能一直挂着，所以配一个短超时兜底。
+                await Promise.race([
+                    ctx.resume(),
+                    new Promise((resolve) => setTimeout(resolve, 150)),
+                ]);
+            } catch { /* 交给下面的状态判断 */ }
+            if (ctx.state !== 'running') {
+                this.needsGesture = true;
+                return false;
+            }
+        }
+        this.needsGesture = false;
         await new Promise((resolve) => {
             try {
                 this.begin(buffer, key, 0, resolve, options.effect || '');
