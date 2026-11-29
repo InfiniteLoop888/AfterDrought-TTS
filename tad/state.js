@@ -13,6 +13,8 @@ export const runtime = {
     streaming: false,
     // 本次回复还允许合成。用户点停止、或这条消息不该读时置 false。
     speakableGeneration: true,
+    // WebAudio 不可用时的兜底播放器。设置面板调音量、判断「现在有没有在响」都要看它。
+    audio: null,
     // 本机缓存里有哪些键。刷新后 memory 是空的，靠这份名单先画出声波。
     cachedKeys: new Set(),
     // 内存里的 blob URL。淘汰只丢这一份，IndexedDB 里还留着。
