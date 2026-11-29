@@ -1,8 +1,9 @@
 import { eventSource, event_types, setExtensionPrompt, extension_prompt_types, extension_prompt_roles } from '../../../../script.js';
 import { compileFormat, DEFAULT_VOICE_FORMAT, formatProblem, hasBracketLine, parseDialogueLines, splitSentences, voiceEffect } from './tad/parse.js';
 import { markLine, unmark, waveMarks } from './tad/mark.js';
-import { VoiceEngine, joinBlobs } from './tad/audio.js';
+import { joinBlobs } from './tad/audio.js';
 import { audioStore } from './tad/store.js';
+import { runtime, notifyQueueChange, waitQueueChange } from './tad/state.js';
 import {
     STORAGE,
     SYNCED_KEYS,
@@ -69,37 +70,14 @@ const inflightRequests = new Map();
 const genQueue = [];
 const autoList = [];
 const playedKeys = new Set();
-const voiceEngine = new VoiceEngine();
 let audio = null;
 let playToken = 0;
 let speechAbort = new AbortController();
-let readingMes = null;
 let draining = false;
 let scanTimer = 0;
 let pumping = false;
-let streaming = false;
 let refreshing = false;
-let queueWaiters = [];
 
-// 合成队列以前靠每 200ms 轮询等下一句。改成「状态变了就唤醒」，省掉白等。
-function notifyQueueChange() {
-    const waiters = queueWaiters;
-    queueWaiters = [];
-    waiters.forEach((resolve) => resolve());
-}
-
-function waitQueueChange() {
-    return new Promise((resolve) => {
-        let done = false;
-        const finish = () => {
-            if (done) return;
-            done = true;
-            resolve();
-        };
-        queueWaiters.push(finish);
-        setTimeout(finish, 1500);
-    });
-}
 
 // 悬浮窗只是入口，关掉之后设置还能从酒馆的扩展面板打开。
 // 面板开着的时候一律藏起来：它就压在悬浮窗原来的位置上，露着会接住本该落在面板上的点击。
@@ -125,7 +103,6 @@ function currentCharacterName() {
     }
 }
 
-let speakableGeneration = true;
 
 function promptEmotionNames() {
     return emotionNames;
@@ -518,7 +495,7 @@ function applyDialoguePrompt() {
         depth,
         false,
         promptRole(prompt.role),
-        () => speakableGeneration && enabled(),
+        () => runtime.speakableGeneration && enabled(),
     );
 }
 
@@ -612,7 +589,7 @@ function generating() {
 }
 
 function replyStreaming() {
-    return streaming || generating();
+    return runtime.streaming || generating();
 }
 
 function gatewayCharacter(name) {
@@ -816,7 +793,7 @@ function forgetVoice(key) {
 // 播放列表里还没轮到的句子不在此列——真被淘汰了，播到它时 ensureCachedUrl 会从库里取回来。
 function memoryInUse(key) {
     if (!key) return false;
-    if (voiceEngine.currentKey === key) return true;
+    if (runtime.engine.currentKey === key) return true;
     if (pending.has(key)) return true;
     if (genQueue.some((item) => item.key === key)) return true;
     return autoList.some((item) => item.key === key);
@@ -831,7 +808,7 @@ function trimMemory() {
         const url = memory.get(key);
         memory.delete(key);
         if (url) URL.revokeObjectURL(url);
-        voiceEngine.dropBlob(key);
+        runtime.engine.dropBlob(key);
     }
 }
 
@@ -877,7 +854,7 @@ function dropCachedAudio(key) {
     memory.delete(key);
     forgetCachedStat(key);
     audioStore.delete(key);
-    voiceEngine.dropBlob(key);
+    runtime.engine.dropBlob(key);
     forgetVoice(key);
 }
 
@@ -949,7 +926,7 @@ async function ensureCachedUrl(key) {
         }
         const next = URL.createObjectURL(record.blob);
         rememberMemory(key, next);
-        voiceEngine.setBlob(key, record.blob);
+        runtime.engine.setBlob(key, record.blob);
         markReady(key, next);
         return next;
     }).catch(() => '').finally(() => restoring.delete(key));
@@ -1327,13 +1304,13 @@ function stopPlayback() {
     const stale = [...inflightRequests.values()];
     inflightRequests.clear();
     playToken += 1;
-    readingMes = null;
+    runtime.readingMes = null;
     speechAbort.abort();
     speechAbort = new AbortController();
     genQueue.splice(0, genQueue.length);
     pending.clear();
     autoList.splice(0, autoList.length);
-    voiceEngine.stop();
+    runtime.engine.stop();
     if (audio) {
         audio.pause();
         audio = null;
@@ -1541,7 +1518,7 @@ async function storeAudio(segment, blob) {
     const previous = memory.get(segment.key);
     if (previous && previous !== url) URL.revokeObjectURL(previous);
     rememberMemory(segment.key, url);
-    voiceEngine.setBlob(segment.key, blob);
+    runtime.engine.setBlob(segment.key, blob);
     audioStore.put({
         key: segment.key,
         blob,
@@ -1571,7 +1548,7 @@ async function playUrl(url, key = '', effect = '') {
     touchCacheTime(key);
     let handled = false;
     try {
-        handled = await voiceEngine.play(url, key || url, { effect: effectsEnabled() ? effect : '' });
+        handled = await runtime.engine.play(url, key || url, { effect: effectsEnabled() ? effect : '' });
     } catch {
         handled = false;
     }
@@ -1579,9 +1556,9 @@ async function playUrl(url, key = '', effect = '') {
     // 没有 WebAudio 或解码失败时退回原来的 <audio>。音效链依赖 WebAudio，这里只保底出声。
     if (audio) audio.pause();
     const next = new Audio(url);
-    next.playbackRate = voiceEngine.rate;
+    next.playbackRate = runtime.engine.rate;
     // 走 <audio> 时音量由元素自己管，不设的话设置面板里的音量对这条路径完全无效。
-    next.volume = voiceEngine.volume;
+    next.volume = runtime.engine.volume;
     next.addEventListener('timeupdate', () => {
         const duration = Number.isFinite(next.duration) ? next.duration : 0;
         paintProgress({
@@ -1679,10 +1656,10 @@ function syncPlayerPause() {
     if (!bar) return;
     const button = bar.querySelector('[data-tad-player="pause"]');
     if (!button) return;
-    const playing = !!voiceEngine.current && !voiceEngine.paused;
+    const playing = !!runtime.engine.current && !runtime.engine.paused;
     button.textContent = playing ? '暂停' : '继续';
     // <audio> 兜底没有暂停点，别给一个点了会跳句的按钮。
-    button.hidden = !voiceEngine.current;
+    button.hidden = !runtime.engine.current;
 }
 
 function paintPlayerInfo(track) {
@@ -1731,8 +1708,8 @@ function paintProgress({ progress = 0, duration = 0, time = 0 } = {}) {
 }
 
 function pauseCurrent() {
-    if (!voiceEngine.current || voiceEngine.paused) return false;
-    if (!voiceEngine.pause()) return false;
+    if (!runtime.engine.current || runtime.engine.paused) return false;
+    if (!runtime.engine.pause()) return false;
     trackNodes(liveTrack).forEach((node) => {
         node.classList.remove('playing');
         node.classList.add('paused');
@@ -1742,8 +1719,8 @@ function pauseCurrent() {
 }
 
 function resumeCurrent() {
-    if (!voiceEngine.paused || !voiceEngine.current) return false;
-    if (!voiceEngine.resume()) return false;
+    if (!runtime.engine.paused || !runtime.engine.current) return false;
+    if (!runtime.engine.resume()) return false;
     trackNodes(liveTrack).forEach((node) => {
         node.classList.remove('paused');
         node.classList.add('playing');
@@ -1754,8 +1731,8 @@ function resumeCurrent() {
 
 function togglePause() {
     // 先认 WebAudio 的暂停点；退回 <audio> 时只能整体暂停。
-    if (voiceEngine.current) {
-        if (voiceEngine.paused) resumeCurrent();
+    if (runtime.engine.current) {
+        if (runtime.engine.paused) resumeCurrent();
         else pauseCurrent();
         return;
     }
@@ -1829,7 +1806,7 @@ function markReady(key, url) {
         node.classList.toggle('played', playedKeys.has(key));
         delete node.dataset.fresh;
     });
-    voiceEngine.prime(key, url);
+    runtime.engine.prime(key, url);
     notifyQueueChange();
 }
 
@@ -1897,11 +1874,11 @@ async function playBubble(btn) {
     if (!url) url = await ensureCachedUrl(key);
     if (!url) return;
     // 点正在播的这句 → 暂停；点暂停的这句 → 接着播，不再从头开始。
-    if (voiceEngine.currentKey === key && !voiceEngine.paused) {
+    if (runtime.engine.currentKey === key && !runtime.engine.paused) {
         pauseCurrent();
         return;
     }
-    if (voiceEngine.paused && voiceEngine.currentKey === key) {
+    if (runtime.engine.paused && runtime.engine.currentKey === key) {
         resumeCurrent();
         return;
     }
@@ -1982,14 +1959,14 @@ async function drainAutoplay() {
                 markPlayed(track);
                 // 下一句如果已经就绪，先解码好，播完这句就能直接接上。
                 const nextKey = autoList[0]?.key;
-                if (nextKey && memory.has(nextKey)) voiceEngine.prime(nextKey, memory.get(nextKey));
+                if (nextKey && memory.has(nextKey)) runtime.engine.prime(nextKey, memory.get(nextKey));
             }
         }
     } finally {
         draining = false;
         if (autoList.length && token === playToken) considerDrain();
         else if (token === playToken) {
-            readingMes = null;
+            runtime.readingMes = null;
             hidePlayer();
         }
     }
@@ -2135,7 +2112,7 @@ function queueMessage(mes, autoplay, full = false) {
         notify('warning', '没有可朗读的内容');
         return;
     }
-    readingMes = mes;
+    runtime.readingMes = mes;
     // 整楼连播时先记下句子顺序，播放条才能上一句/下一句。
     setPlayList(segments.map((segment) => trackOfKey(segment.key)));
     segments.forEach((segment) => enqueueSegment({ ...segment, autoplay: !!autoplay }));
@@ -2165,7 +2142,7 @@ function mountFullButtons() {
         btn.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (readingMes === mes) {
+            if (runtime.readingMes === mes) {
                 stopPlayback();
                 return;
             }
@@ -2554,7 +2531,7 @@ function rerollBubble(btn) {
     if (!btn) return;
     const key = btn.dataset.key;
     playedKeys.delete(key);
-    voiceEngine.stop();
+    runtime.engine.stop();
     dropCachedAudio(key);
     bubblesByKey(key).forEach((node) => {
         node.dataset.status = 'waiting';
@@ -2824,10 +2801,10 @@ function paintControls() {
     setValue('progressive', settings.playback.progressive === true);
     setValue('buffer', settings.playback.bufferSize || 5);
     setValue('volume', settings.playback.volume ?? 1);
-    voiceEngine.setVolume(settings.playback.volume ?? 1);
-    if (audio) audio.volume = voiceEngine.volume;
+    runtime.engine.setVolume(settings.playback.volume ?? 1);
+    if (audio) audio.volume = runtime.engine.volume;
     setValue('rate', settings.playback.rate ?? 1);
-    voiceEngine.setRate(settings.playback.rate ?? 1);
+    runtime.engine.setRate(settings.playback.rate ?? 1);
     setValue('follow', settings.playback.follow !== false);
     setValue('sfx', settings.playback.sfx !== false);
     setValue('notify-enabled', settings.notify.enabled !== false);
@@ -3473,9 +3450,9 @@ function playbackModule() {
     volume.dataset.tad = 'volume';
     volumeLabel.append(volume);
     volume.addEventListener('input', () => {
-        voiceEngine.setVolume(Number(volume.value));
+        runtime.engine.setVolume(Number(volume.value));
         // 正在用 <audio> 兜底播放时，WebAudio 的音量管不到它，得单独同步一下。
-        if (audio) audio.volume = voiceEngine.volume;
+        if (audio) audio.volume = runtime.engine.volume;
     });
     volume.addEventListener('change', () => commitSettings({ playback: { volume: Math.max(0, Math.min(1, Number(volume.value))) } }));
 
@@ -3490,7 +3467,7 @@ function playbackModule() {
     rate.dataset.tad = 'rate';
     rateLabel.append(rate);
     // 拖动时只调引擎，松手才写设置，免得每帧都落一次 localStorage。
-    rate.addEventListener('input', () => voiceEngine.setRate(Number(rate.value)));
+    rate.addEventListener('input', () => runtime.engine.setRate(Number(rate.value)));
     rate.addEventListener('change', () => commitSettings({ playback: { rate: Number(rate.value) } }));
 
     box.append(switches, bufferLabel, volumeLabel, rateLabel, note);
@@ -3817,7 +3794,7 @@ function buildShell() {
             return;
         }
         // 面板没开时，Esc 当成「停止」：正在放或队列里还有句子就一起清掉。
-        if (voiceEngine.current || audio || autoList.length) {
+        if (runtime.engine.current || audio || autoList.length) {
             stopPlayback();
             notify('info', '已停止朗读');
         }
@@ -3930,7 +3907,7 @@ function init() {
     }
     bindBubbleMenu();
     // 播放进度统一走这一个回调：播放条进度、当前句高亮都从这里来。
-    voiceEngine.onProgress = paintProgress;
+    runtime.engine.onProgress = paintProgress;
     // 设置在内存里留了一份，别的标签页改了之后要跟着失效。
     // key 为 null 表示 localStorage 被整体清空，这种也得跟着刷。
     window.addEventListener('storage', (event) => {
@@ -3961,7 +3938,7 @@ function init() {
     // 不摘监听：切后台再回来上下文会重新挂起，每次手势都试一次，代价只是一次状态判断。
     const unlockVoice = () => {
         // 总开关关着就别去建音频上下文。
-        if (enabled()) voiceEngine.unlock();
+        if (enabled()) runtime.engine.unlock();
     };
     document.addEventListener('pointerdown', unlockVoice, true);
     document.addEventListener('keydown', unlockVoice, true);
@@ -3985,10 +3962,10 @@ function init() {
 
     if (event_types.GENERATION_ENDED) {
         eventSource.on(event_types.GENERATION_ENDED, () => {
-            streaming = false;
+            runtime.streaming = false;
             // 这一轮的「定稿账目」到此作废，下一轮从头记。
             streamSeen.clear();
-            speakableGeneration = enabled();
+            runtime.speakableGeneration = enabled();
             if (!enabled()) return;
             const autoplay = autoPlay();
             if (compatMode()) {
@@ -4008,16 +3985,16 @@ function init() {
     }
     if (event_types.GENERATION_STARTED) {
         eventSource.on(event_types.GENERATION_STARTED, async (type) => {
-            streaming = type !== 'quiet';
+            runtime.streaming = type !== 'quiet';
             streamSeen.clear();
-            speakableGeneration = enabled() && type !== 'quiet';
+            runtime.speakableGeneration = enabled() && type !== 'quiet';
             if (enabled()) await loadGatewayCharacters();
             applyDialoguePrompt();
         });
     }
     if (event_types.CHAT_CHANGED) {
         eventSource.on(event_types.CHAT_CHANGED, () => {
-            streaming = false;
+            runtime.streaming = false;
             stopPlayback();
             hookControls.clear();
             streamSeen.clear();

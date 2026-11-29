@@ -1,0 +1,39 @@
+// 运行期共享状态：被两个以上模块读写的值放在这里。
+// ES 模块导出的是只读绑定，A 模块写不了 B 模块导出的 let，所以这类值必须挂在对象上。
+// 只在一个模块内读写的状态不要放进来——留给那个模块自己持有，搬走时不用二次改造。
+
+import { VoiceEngine } from './audio.js';
+
+export const runtime = {
+    // 音频引擎：播放、缓存、试听共用同一个实例（它自己管 AudioContext 和当前音源）。
+    engine: new VoiceEngine(),
+    // 当前正在读的那条消息。自动播放靠它判断一条读完了没有，入队时也要认。
+    readingMes: null,
+    // 正文正在流式输出：这时不做整段补画，也不报「一句都没匹配上」。
+    streaming: false,
+    // 本次回复还允许合成。用户点停止、或这条消息不该读时置 false。
+    speakableGeneration: true,
+};
+
+// 合成队列以前靠每 200ms 轮询等下一句。改成「状态变了就唤醒」，省掉白等。
+// 入队、播放、缓存三处都会让队列前进，所以唤醒点放在这一层，谁都能调。
+let queueWaiters = [];
+
+export function notifyQueueChange() {
+    const waiters = queueWaiters;
+    queueWaiters = [];
+    waiters.forEach((resolve) => resolve());
+}
+
+export function waitQueueChange() {
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            resolve();
+        };
+        queueWaiters.push(finish);
+        setTimeout(finish, 1500);
+    });
+}
