@@ -813,7 +813,7 @@ function voiceRevision(speaker) {
 // 流式增量里模型偶尔把词拆成“顶-撞”“喘-息”，定稿时这根连线又被预设正则去掉；
 // 键跟着文本变，同一句就会白合成一次。夹在字词中间的连接符一律当作不存在：
 // 只认两侧都是中日文的场合，免得误伤 well-known、1-2 这类正常写法；破折号“——”是拖音，不动。
-const GLUE_MARKS = /([\u3400-\u9fff\u3040-\u30ff])[ \t]*[-‐‑－\u00ad\u200b-\u200d\ufeff]+[ \t]*(?=[\u3400-\u9fff\u3040-\u30ff])/g;
+const GLUE_MARKS = /([\u3400-\u9fff\u3040-\u30ff])[ \t\u3000]*[-‐‑－\u00ad\u200b-\u200d\ufeff]+[ \t\u3000]*(?=[\u3400-\u9fff\u3040-\u30ff])/g;
 
 function glueWords(text) {
     return String(text ?? '').replace(GLUE_MARKS, (match, prev) => prev);
@@ -1525,14 +1525,6 @@ function stripDashes(text) {
         .trim();
 }
 
-// 语气里的连线是断句（“气息发紧-句尾带喘”），换成空格当停顿，别把两句粘成一句。
-function spaceDashes(text) {
-    return String(text ?? '')
-        .replace(/[-‐‑－\u00ad\u200b-\u200d\ufeff]/g, ' ')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
-}
-
 // 拟声标签要和前后文字隔开：中文里贴着写（我说[清嗓子]不要动）容易让网关把方括号
 // 当成普通字符念出来。只改送给网关的这份文本，缓存键、显示和比对都不动。
 function spaceAudioTags(text) {
@@ -1543,8 +1535,8 @@ function spaceAudioTags(text) {
 }
 
 async function requestAudio(segment, requestId, signal) {
-    // 语气提示也是中文写的，里面的连字符一起清掉；语气里的连线是断句，换成停顿而不是粘连。
-    const preset = segment.emotion && segment.emotion !== 'default' ? spaceDashes(segment.emotion) : null;
+    // 语气提示也是中文写的，连字符按同一条规则清：中文之间直接连上，其余换空格。
+    const preset = segment.emotion && segment.emotion !== 'default' ? stripDashes(segment.emotion) : null;
     const body = {
         request_id: requestId,
         session_id: sessionId(),
