@@ -11,7 +11,7 @@ import { notify, reportFailure, applyRegexFilters } from './tad/notify.js';
 import { bubbleKey, buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner, speakerKnown, warnUnknownSpeaker, keptFromNode } from './tad/voice.js';
 import { forgetVoice, dropCachedAudio, touchMemory, rememberCachedStat, flushCacheTouch, touchCacheTime, loadCachedKeys, ensureCachedUrl, pruneAudioStore, isCacheReady } from './tad/cache.js';
 import { fetchAudio, cancelRemote, SkipVoice } from './tad/net.js';
-import { VOICE_NODE, bubblesByKey, effectOfKey, markWaiting, markReady, markQueued, paintCachedStatus, refreshVoiceKeys } from './tad/render.js';
+import { VOICE_NODE, bubblesByKey, effectOfKey, markWaiting, markReady, markQueued, paintCachedStatus, refreshVoiceKeys, releaseVoice, releaseVoiceNode, dropSpoken, voiceDisplayOf } from './tad/render.js';
 import {
     STORAGE,
     SYNCED_KEYS,
@@ -99,36 +99,6 @@ function pushAuto(track) {
 
 
 
-function releaseVoiceNode(node) {
-    const plain = document.createElement('span');
-    plain.dataset.tad = 'kept';
-    plain.textContent = keptFromNode(node);
-    // 心声退回纯文本时也保留斜体、不带引号。
-    if (node.dataset.inner === '1') {
-        plain.dataset.inner = '1';
-    }
-    forgetVoice(node.dataset.key);
-    // 气泡模式前面那颗译文节点已经并进 kept 里了，留着会显示两遍。
-    const spoken = node.dataset.tadKind === 'line' ? null : node.previousElementSibling;
-    node.replaceWith(plain);
-    if (spoken?.dataset?.tad === 'spoken') dropSpoken(spoken);
-}
-
-function releaseVoice(key) {
-    bubblesByKey(key).forEach(releaseVoiceNode);
-}
-
-function dropSpoken(spoken) {
-    if (!spoken) return;
-    const gap = spoken.nextSibling;
-    if (gap?.nodeType === Node.TEXT_NODE && !gap.textContent.trim()) gap.remove();
-    spoken.remove();
-}
-
-// 控件当前显示的那句译文：和退回纯文本用的是同一份，换形态时原样搬过去。
-function voiceDisplayOf(node) {
-    return keptFromNode(node);
-}
 
 // 气泡 ↔ 台词就地换形态：只替换这一个控件（和它自己的译文节点），别的 DOM 一个都不碰。
 function recastVoiceNode(node, mode) {

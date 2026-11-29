@@ -6,8 +6,8 @@
 
 import { runtime, notifyQueueChange } from './state.js';
 import { cssEscape } from './text.js';
-import { bubbleKey } from './voice.js';
-import { dropCachedAudio } from './cache.js';
+import { bubbleKey, keptFromNode } from './voice.js';
+import { dropCachedAudio, forgetVoice } from './cache.js';
 
 export const VOICE_NODE = '[data-tad="voice"]';
 export function bubblesByKey(key) {
@@ -78,4 +78,35 @@ export function refreshVoiceKeys() {
         node.classList.remove('loading', 'playing', 'error', 'paused', 'played');
     });
     paintCachedStatus();
+}
+
+export function releaseVoiceNode(node) {
+    const plain = document.createElement('span');
+    plain.dataset.tad = 'kept';
+    plain.textContent = keptFromNode(node);
+    // 心声退回纯文本时也保留斜体、不带引号。
+    if (node.dataset.inner === '1') {
+        plain.dataset.inner = '1';
+    }
+    forgetVoice(node.dataset.key);
+    // 气泡模式前面那颗译文节点已经并进 kept 里了，留着会显示两遍。
+    const spoken = node.dataset.tadKind === 'line' ? null : node.previousElementSibling;
+    node.replaceWith(plain);
+    if (spoken?.dataset?.tad === 'spoken') dropSpoken(spoken);
+}
+
+export function releaseVoice(key) {
+    bubblesByKey(key).forEach(releaseVoiceNode);
+}
+
+export function dropSpoken(spoken) {
+    if (!spoken) return;
+    const gap = spoken.nextSibling;
+    if (gap?.nodeType === Node.TEXT_NODE && !gap.textContent.trim()) gap.remove();
+    spoken.remove();
+}
+
+// 控件当前显示的那句译文：和退回纯文本用的是同一份，换形态时原样搬过去。
+export function voiceDisplayOf(node) {
+    return keptFromNode(node);
 }
