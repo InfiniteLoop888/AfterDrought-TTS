@@ -19,6 +19,16 @@ export const runtime = {
     memory: new Map(),
     // 正在合成的键：气泡据此显示「排队中」。
     pending: new Set(),
+    // 合成队列、自动朗读队列、已播过的键：缓存淘汰要避开它们，播放要推进它们。
+    genQueue: [],
+    autoList: [],
+    playedKeys: new Set(),
+    // 在途请求与「正在从库里取回」的任务，停止播放时要按它们撤回。
+    inflightRequests: new Map(),
+    restoring: new Map(),
+    // 缓存账目：条数与总字节常驻内存，别每生成一句就把整库读一遍。
+    cacheStats: { count: 0, bytes: 0 },
+    cacheSizes: new Map(),
 };
 
 // 合成队列以前靠每 200ms 轮询等下一句。改成「状态变了就唤醒」，省掉白等。

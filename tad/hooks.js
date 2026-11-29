@@ -11,4 +11,12 @@ export const hooks = {
     refreshPrompt: () => {},
     // 通知里的「点击重试」：按缓存键找回气泡，重新排进合成队列。
     retryFailed: () => {},
+    // 音频到手：把气泡标成可播，并把地址预热进播放器。
+    markReady: () => {},
+    // 库里的 blob 没了：气泡退回未生成，等用户再点一次。
+    markWaiting: () => {},
+    // 名单读完：把还停在 waiting 的气泡按缓存补成可播。
+    paintCachedStatus: () => {},
+    // 缓存条数/体积变了：刷新设置面板上的那行字。
+    refreshCacheCount: () => {},
 };
