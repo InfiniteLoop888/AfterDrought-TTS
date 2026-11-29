@@ -3,36 +3,34 @@ import { compileFormat, DEFAULT_VOICE_FORMAT, formatProblem, hasBracketLine, par
 import { markLine, unmark, waveMarks } from './tad/mark.js';
 import { VoiceEngine, joinBlobs } from './tad/audio.js';
 import { audioStore } from './tad/store.js';
-
-const STORAGE = {
-    api: 'tad_api',
-    token: 'tad_token',
-    auto: 'tad_auto',
-    enabled: 'tad_enabled',
-    inject: 'tad_inject',
-    render: 'tad_render',
-    settings: 'tad_settings',
-    fab: 'tad_fab',
-    fabShow: 'tad_fab_show',
-};
-
-// 这些键改了，别的标签页要跟着刷。只认设置 JSON 的话，总开关、渲染方式、API 地址
-// 都会卡到下次刷新页面才生效。缓存目录句柄存在 IndexedDB 里，不在此列。
-const SYNCED_KEYS = new Set([
-    STORAGE.settings,
-    STORAGE.enabled,
-    STORAGE.render,
-    STORAGE.api,
-    STORAGE.token,
-    STORAGE.auto,
-    STORAGE.fab,
-    STORAGE.fabShow,
-    STORAGE.inject,
-]);
+import {
+    STORAGE,
+    SYNCED_KEYS,
+    LEGACY_API,
+    DEFAULT_API,
+    apiBase,
+    apiHeaders,
+    enabled,
+    fabEnabled,
+    autoPlay,
+    loadSettings,
+    saveSettings,
+    resetSettingsCache,
+    playbackSettings,
+    compatMode,
+    compatSince,
+    effectsEnabled,
+    fullScope,
+    skipRewrite,
+    renderMode,
+    voiceFormat,
+    emotionTextMode,
+    promptTextLang,
+} from './tad/settings.js';
+import { escapeHtmlAttr, cssEscape, glueWords, stripDashes, spaceAudioTags, halves, htmlToNodes } from './tad/text.js';
+import { sniffAudioExt, safeFilePart, shortHash } from './tad/blob.js';
 
 const PROMPT_KEY = 'tts-afterdrought-dialogue';
-const LEGACY_API = 'http://127.0.0.1:7860';
-const DEFAULT_API = 'http://127.0.0.1:9881';
 // 情绪词表按大类排：提示词里分组列出来，模型挑词比在一长串近义词里翻快得多。
 // 网关 /v1/emotions 返回的默认就是这一套；多出来或改名的词落到「其他」，不会丢。
 const EMOTION_GROUPS = [
@@ -103,35 +101,6 @@ function waitQueueChange() {
     });
 }
 
-function apiBase() {
-    let stored = (localStorage.getItem(STORAGE.api) || '').trim();
-    if (!stored || stored.replace(/\/+$/, '') === LEGACY_API) stored = DEFAULT_API;
-    let base = stored.replace(/\/+$/, '').replace(/\/api\/v1$/, '').replace(/\/v1$/, '');
-    try {
-        const url = new URL(base);
-        const local = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
-        let path = url.pathname.replace(/\/+$/, '');
-        if (local && path === '/tts') path = '';
-        base = url.origin + path;
-    } catch { /* 不是绝对地址就用整理过的字符串 */ }
-    return base;
-}
-
-function apiHeaders(extra) {
-    const headers = extra ? { ...extra } : {};
-    const token = (localStorage.getItem(STORAGE.token) || '').trim();
-    if (token) headers.authorization = `Bearer ${token}`;
-    return headers;
-}
-
-function enabled() {
-    return localStorage.getItem(STORAGE.enabled) !== '0';
-}
-
-function fabEnabled() {
-    return localStorage.getItem(STORAGE.fabShow) !== '0';
-}
-
 // 悬浮窗只是入口，关掉之后设置还能从酒馆的扩展面板打开。
 // 面板开着的时候一律藏起来：它就压在悬浮窗原来的位置上，露着会接住本该落在面板上的点击。
 function applyFabVisibility() {
@@ -141,110 +110,7 @@ function applyFabVisibility() {
     fab.hidden = !fabEnabled() || (overlay ? !overlay.hidden : false);
 }
 
-function autoPlay() {
-    return localStorage.getItem(STORAGE.auto) === '1';
-}
 
-function defaultSettings() {
-    return {
-        version: 2,
-        prompt: { enabled: true, depth: 1, role: 'system', content: '', builtin: true, format: DEFAULT_VOICE_FORMAT, emotionText: false, textLang: 'zh' },
-        playback: { scope: 'dialogue', compat: false, autoInfer: false, progressive: false, bufferSize: 5, volume: 1, rate: 1, follow: true, sfx: true },
-        notify: { enabled: true, success: false, warning: true, error: true },
-        regexFilters: [
-            { enabled: true, regex: '/<think>[\\s\\S]*?<\\/think>\\n?/g', replacement: '' },
-        ],
-    };
-}
-
-function isPlainObject(value) {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function deepDefaults(target, source) {
-    if (!isPlainObject(target)) return JSON.parse(JSON.stringify(source));
-    for (const key of Object.keys(source)) {
-        if (!Object.prototype.hasOwnProperty.call(target, key)) {
-            target[key] = JSON.parse(JSON.stringify(source[key]));
-        } else if (isPlainObject(source[key]) && isPlainObject(target[key])) {
-            deepDefaults(target[key], source[key]);
-        }
-    }
-    return target;
-}
-
-// 设置以前每次调用都 JSON.parse 一遍，被正则、渲染、播放的热路径反复调用。
-// 现在只在内存里留一份，写入时同步失效，读到的永远是同一个对象。
-let settingsCache = null;
-
-function loadSettings() {
-    if (settingsCache) return settingsCache;
-    const defaults = defaultSettings();
-    let saved = {};
-    try {
-        saved = JSON.parse(localStorage.getItem(STORAGE.settings) || '{}');
-    } catch { saved = {}; }
-    const settings = deepDefaults(isPlainObject(saved) ? saved : {}, defaults);
-    if (!localStorage.getItem(STORAGE.settings) && localStorage.getItem(STORAGE.inject) === '0') {
-        settings.prompt.enabled = false;
-    }
-    settings.playback.bufferSize = Math.max(1, Math.min(20, Number(settings.playback.bufferSize) || 5));
-    settings.playback.volume = Math.max(0, Math.min(1, Number(settings.playback.volume)));
-    if (Number.isNaN(settings.playback.volume)) settings.playback.volume = 1;
-    settings.playback.rate = Math.max(0.5, Math.min(2, Number(settings.playback.rate) || 1));
-    settings.playback.follow = settings.playback.follow !== false;
-    settings.playback.sfx = settings.playback.sfx !== false;
-    if (!Array.isArray(settings.regexFilters)) settings.regexFilters = defaults.regexFilters;
-    // 存坏了就退回默认模板，不然提示词、解析、渲染三边对不上。
-    const storedFormat = String(settings.prompt.format || '').trim();
-    settings.prompt.format = storedFormat && !formatProblem(storedFormat) ? storedFormat : DEFAULT_VOICE_FORMAT;
-    settings.version = 2;
-    settingsCache = settings;
-    return settings;
-}
-
-function saveSettings(settings) {
-    settings.version = 2;
-    settingsCache = settings;
-    localStorage.setItem(STORAGE.settings, JSON.stringify(settings));
-}
-
-function resetSettingsCache() {
-    settingsCache = null;
-}
-
-function playbackSettings() {
-    return loadSettings().playback;
-}
-
-function compatMode() {
-    return playbackSettings().compat === true;
-}
-
-// 兼容模式只由开关写入，状态存在 localStorage，刷新、关总开关都不会重置。
-// 所以报「开着」的时候得说清是几时打开的，否则看着就像它自己冒出来的。
-function compatSince() {
-    const at = playbackSettings().compatAt;
-    const when = Date.parse(String(at || ''));
-    if (!Number.isFinite(when)) return '这一版之前就开着，没有记录。';
-    return `上次打开：${new Date(when).toLocaleString()}。`;
-}
-
-function effectsEnabled() {
-    return playbackSettings().sfx !== false;
-}
-
-function fullScope() {
-    return playbackSettings().scope === 'full';
-}
-
-function skipRewrite() {
-    return compatMode();
-}
-
-function renderMode() {
-    return localStorage.getItem(STORAGE.render) === 'line' ? 'line' : 'bubble';
-}
 
 function currentCharacterName() {
     try {
@@ -278,17 +144,6 @@ function emotionTableText() {
     const rest = names.filter((name) => !listed.has(name));
     if (rest.length) lines.push(`其他：${rest.join('、')}`);
     return lines.join('\n');
-}
-
-// 语气描述模式：标签第二段写模型自己组织的一句表演提示，网关查不到就当 instruction，
-// 所以这里不再贴词表，改教它怎么写。关掉时和以前完全一样，只写情绪词。
-function emotionTextMode() {
-    return loadSettings().prompt.emotionText === true;
-}
-
-// 文本语言只改标签里念出来的那句：译文/正文保持中文，语气提示也仍然用中文写。
-function promptTextLang() {
-    return loadSettings().prompt.textLang === 'ja' ? 'ja' : 'zh';
 }
 
 /** 提示词里「第二段写什么」这一段：情绪词模式给词表，描述模式给写法示例。 */
@@ -476,12 +331,6 @@ function watchGatewayCharacters() {
         }
     });
     schedule(delay);
-}
-
-// 台词格式：提示词、解析、渲染共用同一条模板（见 tad/parse.js 的 compileFormat）。
-function voiceFormat() {
-    const stored = String(loadSettings().prompt.format || '').trim();
-    return stored && !formatProblem(stored) ? stored : DEFAULT_VOICE_FORMAT;
 }
 
 /** 把占位符换成示例值，提示词里的例子就不用手写三遍格式。 */
@@ -766,15 +615,6 @@ function replyStreaming() {
     return streaming || generating();
 }
 
-function escapeHtmlAttr(value) {
-    return String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-}
-
 function gatewayCharacter(name) {
     const key = String(name || '').trim().toLowerCase();
     if (!key) return null;
@@ -835,13 +675,6 @@ function voiceRevision(speaker) {
 // 流式增量里模型偶尔把词拆成“顶-撞”“喘-息”，定稿时这根连线又被预设正则去掉；
 // 键跟着文本变，同一句就会白合成一次。夹在字词中间的连接符一律当作不存在：
 // 只认两侧都是中日文的场合，免得误伤 well-known、1-2 这类正常写法；破折号“——”是拖音，不动。
-const GLUE_GAP = '[ \\t\\u3000\\u200b-\\u200d\\ufeff]*';
-const GLUE_DASH = '[\\-\\u2010\\u2011\\u2012\\u2013\\u2212\\ufe58\\ufe63\\uff0d\\u00ad\\u200b-\\u200d\\ufeff]+';
-const GLUE_MARKS = new RegExp(`([\\u3400-\\u9fff\\u3040-\\u30ff])${GLUE_GAP}${GLUE_DASH}${GLUE_GAP}(?=[\\u3400-\\u9fff\\u3040-\\u30ff])`, 'g');
-
-function glueWords(text) {
-    return String(text ?? '').replace(GLUE_MARKS, (match, prev) => prev);
-}
 
 function bubbleKey(speaker, emotion, text) {
     const who = canonicalSpeaker(speaker);
@@ -1171,13 +1004,6 @@ function releaseVoiceNode(node) {
 
 function releaseVoice(key) {
     bubblesByKey(key).forEach(releaseVoiceNode);
-}
-
-// build*Html 产出的是字符串，落地时统一走 template：属性顺序、引号都由浏览器自己决定。
-function htmlToNodes(html) {
-    const tpl = document.createElement('template');
-    tpl.innerHTML = String(html).trim();
-    return tpl.content;
 }
 
 function dropSpoken(spoken) {
@@ -1546,22 +1372,8 @@ const MAX_ATTEMPTS = 3;
 
 // ---------- 长句兜底 ----------
 // 网关嫌文本太长时按标点切成两半，各自请求，再把音频拼回一整句。
-const SPLIT_MARKS = /[，,；;。！？!?…、：:\s]/g;
 const TOO_LONG_CODES = new Set(['input_too_long', 'text_too_long', 'max_character_limit_exceeded', 'too_long']);
 const TOO_LONG_WORDS = /(?:too (?:long|large)|exceed\w*\s+(?:the\s+)?(?:max\w*|length|limit)|长度超|太长|过长|字数超|超过.{0,6}(?:字|字符|长度))/i;
-
-function halves(text) {
-    const value = String(text || '').trim();
-    if (value.length < 12) return null;
-    const middle = value.length / 2;
-    const marks = [...value.matchAll(SPLIT_MARKS)].map((match) => match.index + 1);
-    if (!marks.length) return null;
-    const cut = marks.reduce((best, pos) => (Math.abs(pos - middle) < Math.abs(best - middle) ? pos : best), marks[0]);
-    const head = value.slice(0, cut).trim();
-    const tail = value.slice(cut).trim();
-    if (head.length < 4 || tail.length < 4) return null;
-    return [head, tail];
-}
 
 function tooLongError(error) {
     const status = Number(error?.status) || 0;
@@ -1658,24 +1470,6 @@ async function fetchAudioOnce(segment, signal) {
         signal.removeEventListener('abort', relay);
         if (inflightRequests.get(segment.key)?.requestId === request.requestId) inflightRequests.delete(segment.key);
     }
-}
-
-// 连字符在流式增量里时有时无，送进网关只会多一个顿点：中日文之间直接连上，
-// 其余场合换成空格，免得 well-known 粘成一个词反而读错。破折号“——”是拖音，不动。
-function stripDashes(text) {
-    return glueWords(text)
-        .replace(/[-\u2010\u2011\u2012\u2013\u2212\ufe58\ufe63\uff0d\u00ad\u200b-\u200d\ufeff]/g, ' ')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
-}
-
-// 拟声标签要和前后文字隔开：中文里贴着写（我说[清嗓子]不要动）容易让网关把方括号
-// 当成普通字符念出来。只改送给网关的这份文本，缓存键、显示和比对都不动。
-function spaceAudioTags(text) {
-    return stripDashes(text)
-        .replace(/\s*(\[[^\[\]]{1,20}\])\s*/g, ' $1 ')
-        .replace(/[ \t]{2,}/g, ' ')
-        .trim();
 }
 
 async function requestAudio(segment, request, signal) {
@@ -1808,12 +1602,6 @@ async function playUrl(url, key = '', effect = '') {
         next.onerror = finish;
         next.play().catch(finish);
     });
-}
-
-// key 里有换行和引号（由角色/情绪/台词拼出来），必须转义后当选择器用。
-function cssEscape(value) {
-    const text = String(value ?? '');
-    return globalThis.CSS?.escape ? CSS.escape(text) : text.replace(/["\\]/g, '\\$&');
 }
 
 function bubblesByKey(key) {
@@ -2804,24 +2592,6 @@ function playFromNode(btn) {
     });
 }
 
-// 网关可能回 wav，也可能回 mp3/ogg。按文件头判断真实编码，文件名后缀别再说谎。
-// 只做识别，不做兜底：认不出来就返回空串，让调用方决定是报错还是当 wav 存。
-async function sniffAudioExt(blob) {
-    try {
-        const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-        const ascii = (start, end) => String.fromCharCode(...head.slice(start, end));
-        if (ascii(0, 4) === 'RIFF') return 'wav';
-        if (ascii(0, 4) === 'OggS') return 'ogg';
-        if (ascii(0, 4) === 'fLaC') return 'flac';
-        if (ascii(0, 4) === 'FORM') return 'aiff';
-        if (ascii(4, 8) === 'ftyp') return 'm4a';
-        if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'webm';
-        if (ascii(0, 3) === 'ID3') return 'mp3';
-        if (head[0] === 0xff && (head[1] & 0xe0) === 0xe0) return 'mp3';
-    } catch { /* 读不出文件头就当未知 */ }
-    return '';
-}
-
 async function downloadBubble(btn) {
     const key = btn?.dataset.key;
     const url = touchMemory(key) || await ensureCachedUrl(key);
@@ -3255,16 +3025,6 @@ async function ensureFolderPermission() {
     const mode = { mode: 'readwrite' };
     if (await folderHandle.queryPermission(mode) === 'granted') return true;
     return await folderHandle.requestPermission(mode) === 'granted';
-}
-
-function safeFilePart(value) {
-    // 方括号是文件名里的分隔符，正文里出现也要换掉，不然导入时切不回去。
-    return String(value || 'voice').replace(/[<>:"/\\|?*[\]\u0000-\u001f]/g, '_').slice(0, 40) || 'voice';
-}
-
-async function shortHash(text) {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
-    return [...new Uint8Array(digest)].slice(0, 4).map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 // 目录里已经有这个文件，但长度对不上（重新生成过）→ 还是要覆盖。
