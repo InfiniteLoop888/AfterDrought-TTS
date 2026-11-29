@@ -2165,6 +2165,15 @@ function mountFullButtons() {
     });
 }
 
+// 句子已经在合成队列里（流式期间提前排过队），自动朗读不能因为 enqueue 被 queued 挡掉
+// 就漏播：这里补一个自动播放位。同一句只推一次，免得播两遍。
+function promoteAuto(btn) {
+    const key = btn?.dataset?.key;
+    if (!key) return;
+    if (autoList.some((item) => item.key === key)) return;
+    pushAuto(trackOf(btn));
+}
+
 function scheduleLast(autoplay) {
     if (!enabled()) return;
     const last = lastMesText();
@@ -2180,6 +2189,7 @@ function scheduleLast(autoplay) {
         }
         if (autoplay && btn.dataset.status !== 'ready' && btn.dataset.status !== 'error') btn.dataset.autoplay = '1';
         if (btn.dataset.status === 'waiting') enqueue(btn, { autoplay });
+        else if (autoplay && btn.dataset.status === 'queued') promoteAuto(btn);
     });
     pump();
 }
@@ -2201,6 +2211,36 @@ function queueLastPending(attempt = 0) {
         return;
     }
     scheduleLast(false);
+}
+
+// 流式输出时同一句话会随着 token 一直变长，而缓存键由文本拼出来——文本一变就是另一句。
+// 所以这里只给「同一个 key 连续扫描都在、并且至少稳了这么久」的句子派发：半截台词不会
+// 骗走请求，已定稿的句子又能边生成边合成。生成结束时 GENERATION_ENDED 仍会兜底排一遍。
+const STREAM_STABLE_MS = 300;
+let streamSeen = new Map(); // key → 第一次看到它的时间戳
+
+function queueStreamStable() {
+    if (!enabled() || !replyStreaming()) return;
+    const last = lastMesText();
+    if (!last) return;
+    const now = Date.now();
+    const seen = new Map();
+    last.querySelectorAll(VOICE_NODE).forEach((btn) => {
+        if (btn.dataset.settled === '0' || btn.dataset.status !== 'waiting') return;
+        const key = btn.dataset.key;
+        if (!key) return;
+        const firstSeen = streamSeen.get(key);
+        // 这一轮才冒出来的句子先记账不下发，等下一次扫描还是同一句话才认它定稿。
+        if (firstSeen === undefined) {
+            seen.set(key, now);
+            return;
+        }
+        seen.set(key, firstSeen);
+        if (now - firstSeen < STREAM_STABLE_MS) return;
+        // 流式中途只入队不播放，免得正文还在写就出声；自动朗读由生成结束统一接管。
+        enqueue(btn, { autoplay: false });
+    });
+    streamSeen = seen;
 }
 
 // 楼层里有没有语音标签。标准形状只认 <tts>；换了自定义模板就按模板里第一段固定文字找，
@@ -2467,6 +2507,8 @@ function scan() {
     // 只有「正文有标签、楼里却没有控件」时才动手。
     if (formatterHooked) {
         repairMissingBubbles();
+        // 流式中途只派发「已经定稿」的句子，其余交给生成结束。
+        queueStreamStable();
         return;
     }
     const ctx = chatContext();
@@ -2477,9 +2519,11 @@ function scan() {
         const mesid = Number(node.closest('.mes')?.getAttribute('mesid'));
         patchMesText(node, mesid, chat);
     });
-    // scan 只负责把控件补进 DOM，绝不派发合成：它被任何 DOM 变动触发（切聊天、删楼、
-    // 开关面板），在这里发请求就会把历史楼层一起扫一遍。刷新/切聊天后要排的只有
-    // 最后一楼，由 queueLastPending() 单独做；生成结束由 GENERATION_ENDED 显式排。
+    // scan 不会给历史楼层派发合成：它被任何 DOM 变动触发（切聊天、删楼、开关面板），
+    // 在这里无脑发请求就会把历史里没生成过的句子一起扫一遍。刷新/切聊天后要排的只有
+    // 最后一楼，由 queueLastPending() 做；流式中的定稿句子由 queueStreamStable() 排；
+    // 生成结束再由 GENERATION_ENDED 兜底排一次。
+    queueStreamStable();
 }
 
 function rerollBubble(btn) {
@@ -3854,6 +3898,8 @@ function init() {
     if (event_types.GENERATION_ENDED) {
         eventSource.on(event_types.GENERATION_ENDED, () => {
             streaming = false;
+            // 这一轮的「定稿账目」到此作废，下一轮从头记。
+            streamSeen.clear();
             speakableGeneration = enabled();
             if (!enabled()) return;
             const autoplay = autoPlay();
@@ -3875,6 +3921,7 @@ function init() {
     if (event_types.GENERATION_STARTED) {
         eventSource.on(event_types.GENERATION_STARTED, async (type) => {
             streaming = type !== 'quiet';
+            streamSeen.clear();
             speakableGeneration = enabled() && type !== 'quiet';
             if (enabled()) await loadGatewayCharacters();
             applyDialoguePrompt();
@@ -3885,6 +3932,7 @@ function init() {
             streaming = false;
             stopPlayback();
             hookControls.clear();
+            streamSeen.clear();
             applyDialoguePrompt();
             scheduleScan();
             // 换聊天等于换「最后一楼」：同样只给那一楼补排，历史楼层不动。
