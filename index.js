@@ -9,6 +9,7 @@ import { chatContext, currentCharacterName } from './tad/chat.js';
 import { gatewayCharacters, rosterNames, loadGatewayCharacters, watchGatewayCharacters, gatewayCharacter, normalizeName, canonicalSpeaker, voiceRevision } from './tad/roster.js';
 import { splitEmotion, loadEmotionNames, dialoguePrompt, applyDialoguePrompt } from './tad/prompt.js';
 import { notify, reportFailure, applyRegexFilters } from './tad/notify.js';
+import { bubbleKey, buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner, speakerKnown, warnUnknownSpeaker, keptFromNode } from './tad/voice.js';
 import {
     STORAGE,
     SYNCED_KEYS,
@@ -38,7 +39,6 @@ import { sniffAudioExt, safeFilePart, shortHash } from './tad/blob.js';
 
 // 酒馆 1.19 的 MESSAGE_SANITIZE 会给正文里的每个 class 加 custom- 前缀（只放行 fa-/note-/monospace），
 // 所以正文控件的锚点一律用 data-*：DOMPurify 不动 data 属性，class 在 1.19 里保不住。
-const BARS_HTML = '<span data-tad="waves"><span data-tad="bar"></span><span data-tad="bar"></span><span data-tad="bar"></span></span>';
 const VOICE_NODE = '[data-tad="voice"]';
 const LONG_PRESS_MS = 550;
 
@@ -46,15 +46,12 @@ const REQUEST_TIMEOUT_MS = 120000;
 // 内存里的 blob URL 会一直占着音频数据，不设上限的话聊一晚上能涨到几百 MB。
 // 淘汰只丢内存这一份，IndexedDB 里还留着，下次播放由 ensureCachedUrl 取回来。
 const MEMORY_MAX_ITEMS = 64;
-const memory = new Map();
-// 本机缓存里有哪些 key。刷新页面后 memory 是空的，靠这份名单先画出声波，
+// 本机缓存里有哪些 key。刷新页面后 runtime.memory 是空的，靠这份名单先画出声波，
 // 真正播放时再从 IndexedDB 取回 blob（见 ensureCachedUrl）。
-const cachedKeys = new Set();
 // 缓存的账目（条数、总字节、每条大小）常驻内存，别再每生成一句就把整库读一遍。
 const cacheStats = { count: 0, bytes: 0 };
 const cacheSizes = new Map();
 const restoring = new Map();
-const pending = new Set();
 const inflightRequests = new Map();
 const genQueue = [];
 const autoList = [];
@@ -93,126 +90,6 @@ function replyStreaming() {
 // 键跟着文本变，同一句就会白合成一次。夹在字词中间的连接符一律当作不存在：
 // 只认两侧都是中日文的场合，免得误伤 well-known、1-2 这类正常写法；破折号“——”是拖音，不动。
 
-function bubbleKey(speaker, emotion, text) {
-    const who = canonicalSpeaker(speaker);
-    // 语气段（第二段）同样会在流式里带「-」、定稿后消失，键里也按同一条规则清掉，
-    // 否则文本没变、只有语气少了根连线，照样会重新合成一次。
-    return `${who}\n${stripDashes(emotion)}\n${glueWords(text)}\n${voiceRevision(who)}`;
-}
-
-function voiceAttrs(speaker, emotion, text, settled) {
-    // 别名先归并到显示名，缓存键和播放条才不会同一个角色出现两份。
-    speaker = canonicalSpeaker(speaker);
-    // 连接符既不该进键，也不该进请求：流式中途带、定稿后没有，同一句只该合成一次。
-    text = glueWords(text);
-    // 「电话·开心」：标记词只决定播放音效，送给网关的情绪是后面的「开心」。
-    const spoken = splitEmotion(emotion);
-    const key = bubbleKey(speaker, spoken.emotion, text);
-    // 只要本机缓存里有这条就算就绪：刷新后立刻显示声波，点一下就能播。
-    const known = isCached(key);
-    const status = known ? 'ready' : (pending.has(key) ? 'queued' : 'waiting');
-    const settledAttr = settled ? '' : ' data-settled="0"';
-    const effectAttr = spoken.effect ? ` data-effect="${spoken.effect}"` : '';
-    const effectName = spoken.effect === 'phone' ? '电话' : (spoken.effect === 'inner' ? '心声' : '');
-    const shownEmotion = spoken.emotion && spoken.emotion !== 'default' ? ` · ${spoken.emotion}` : '';
-    const label = `播放 ${speaker}${shownEmotion}${effectName ? `（${effectName}音效）` : ''}`;
-    // 声波是 span，键盘和读屏都够不着。补上按钮语义和标签。
-    // 播放地址不再写到 DOM 上：内存里的 blob URL 会被 LRU 回收，节点指着它就成了坏链接。
-    const attrs = ` role="button" tabindex="0" aria-label="${escapeHtmlAttr(label)}" data-status="${status}" data-key="${escapeHtmlAttr(key)}" data-text="${escapeHtmlAttr(text)}" data-voice-name="${escapeHtmlAttr(speaker)}" data-voice-emotion="${escapeHtmlAttr(spoken.emotion)}"${effectAttr}${settledAttr}`;
-    return { attrs };
-}
-
-function buildBubbleHtml(speaker, emotion, text, settled = true, inner = false) {
-    const state = voiceAttrs(speaker, emotion, text, settled);
-    const width = Math.min(220, 60 + Math.max(2, Math.ceil(text.length * 0.25)) * 10);
-    const seconds = Math.max(2, Math.ceil(text.length * 0.25));
-    // 气泡只显示声波和大致时长，长句不好分辨，用 title 补上说话人和台词开头。
-    const excerpt = text.length > 40 ? `${text.slice(0, 40)}…` : text;
-    const spoken = splitEmotion(emotion);
-    const effectName = spoken.effect === 'phone' ? '电话' : (spoken.effect === 'inner' ? '心声' : '');
-    const shown = spoken.emotion && spoken.emotion !== 'default' ? ` · ${spoken.emotion}` : '';
-    const tip = `${speaker}${shown}${effectName ? `（${effectName}）` : ''}：${excerpt}`;
-    return `<span data-tad="voice" data-tad-kind="bubble" style="width: ${width}px"${state.attrs}${inner ? ' data-inner="1"' : ''} title="${escapeHtmlAttr(tip)}">${BARS_HTML}<span data-tad="duration">${seconds}&quot;</span></span>`;
-}
-
-function spokenColor(html, inner = false) {
-    return `<span data-tad="spoken"${inner ? ' data-inner="1"' : ''}>${html}</span>`;
-}
-
-function presentDialogue(text, inner = false) {
-    const value = String(text || '').trim();
-    // 心声本来就不带引号（斜体显示），和 ST 的 data-sttts-inner 一致。
-    if (inner) return value;
-    // 中文弯引号（“”）、全角引号也要认，否则会在已有引号外面再套一层半角引号。
-    if (/^[「『\u201C\u201D\u2018\u2019\uFF02"]/.test(value)) return value;
-    // 补引号时用中文引号：解析时原引号已被剥掉，用半角的话正文和别的楼层对不上。
-    return `\u201C${value}\u201D`;
-}
-
-// 情绪字段里写着心声就算心声：这类台词在正文里不带引号，斜体显示。
-// 语气描述模式里第二段是一整句提示，说到「内心」「独白」只是描述，不是标记。
-function innerVoice(emotion) {
-    if (emotionTextMode()) return false;
-    return /心声|内心|独白|inner/i.test(emotion || '');
-}
-
-function lineIsInner(line) {
-    if (emotionTextMode()) return false;
-    return line.inner === true || innerVoice(line.emotion);
-}
-
-// 扩展关掉时正文不再改写，把「译文<tts>角色|情绪|文本</tts>」收成读者该看的样子。
-// 顺带清掉可能残留的标记字符，免得私用区字符留在正文里。
-function humanizeTtsTags(html) {
-    return unmark(String(html || ''))
-        .replace(/(["」』\u201D\u2019\uFF02])\s*<(?:i-)?tts>[\s\S]*?<\/(?:i-)?tts>/gi, '$1')
-        .replace(/<(?:i-)?tts>([\s\S]*?)<\/(?:i-)?tts>/gi, (match, inner) => {
-            const parts = String(inner).replace(/｜/g, '|').split('|');
-            const spoken = parts.length >= 2 ? parts[parts.length - 1].trim() : '';
-            if (!spoken) return '';
-            const emotion = parts.length === 3 ? parts[1].trim() : '';
-            return escapeHtmlAttr(presentDialogue(spoken, innerVoice(emotion)));
-        });
-}
-
-function buildLineHtml(speaker, emotion, text, settled = true, options = {}) {
-    const state = voiceAttrs(speaker, emotion, text, settled);
-    const spoken = splitEmotion(emotion);
-    const effectName = spoken.effect === 'phone' ? '电话' : (spoken.effect === 'inner' ? '心声' : '');
-    const title = `${speaker}${spoken.emotion && spoken.emotion !== 'default' ? ` · ${spoken.emotion}` : ''}${effectName ? `（${effectName}）` : ''}`;
-    const display = options.display ?? presentDialogue(text, options.inner);
-    const innerAttr = options.inner ? ' data-inner="1"' : '';
-    return `<span data-tad="voice" data-tad-kind="line"${state.attrs}${innerAttr} title="${escapeHtmlAttr(title)}"><span data-tad="line-body">${escapeHtmlAttr(display)}</span><span data-tad="line-mark">${BARS_HTML}</span></span>`;
-}
-
-function speakerKnown(name) {
-    if (!gatewayCharacters.length) return true;
-    return gatewayCharacter(name) !== null;
-}
-
-// 同一个名字只提示一次：每楼每句都弹一遍反而看不清。
-const warnedSpeakers = new Set();
-function warnUnknownSpeaker(name) {
-    const key = normalizeName(name) || String(name || '');
-    if (warnedSpeakers.has(key)) return;
-    warnedSpeakers.add(key);
-    const roster = gatewayCharacters.map((item) => rosterNames(item).name).filter(Boolean).slice(0, 8).join('、');
-    console.warn(`[tts-afterdrought] 网关角色表里没有「${name}」，这句可能合不出来。表里有：${roster || '（空）'}`);
-    notify('warning', `网关角色表里没有「${name}」，这句可能合不出来。表里有：${roster || '（空）'}`);
-}
-
-function keptFromNode(node) {
-    const inner = node.dataset.inner === '1';
-    if (node.dataset.tadKind === 'line') {
-        return node.querySelector('[data-tad="line-body"]')?.textContent || presentDialogue(node.dataset.text || '', inner);
-    }
-    // 气泡模式：读者看到的是气泡前面那句译文，退回纯文本时留下的也该是译文，不是原文。
-    const spoken = node.previousElementSibling;
-    if (spoken?.dataset?.tad === 'spoken') return spoken.textContent || '';
-    return presentDialogue(node.dataset.text || '', inner);
-}
-
-// 自动连播队列也存 { key, node }：同一楼里重复的台词会被当成两句，各自高亮、各自记已播。
 function pushAuto(track) {
     if (!track?.key) return;
     if (autoList.some((item) => item.key === track.key && (item.node || null) === (track.node || null))) return;
@@ -221,7 +98,7 @@ function pushAuto(track) {
 
 function forgetVoice(key) {
     if (!key) return;
-    pending.delete(key);
+    runtime.pending.delete(key);
     const queued = genQueue.findIndex((item) => item.key === key);
     if (queued >= 0) genQueue.splice(queued, 1);
     for (let i = autoList.length - 1; i >= 0; i -= 1) {
@@ -234,19 +111,19 @@ function forgetVoice(key) {
 function memoryInUse(key) {
     if (!key) return false;
     if (runtime.engine.currentKey === key) return true;
-    if (pending.has(key)) return true;
+    if (runtime.pending.has(key)) return true;
     if (genQueue.some((item) => item.key === key)) return true;
     return autoList.some((item) => item.key === key);
 }
 
 // 按插入顺序淘汰最久没动过的：越常播的句子在 Map 里越靠后。
 function trimMemory() {
-    if (memory.size <= MEMORY_MAX_ITEMS) return;
+    if (runtime.memory.size <= MEMORY_MAX_ITEMS) return;
     for (const key of [...memory.keys()]) {
-        if (memory.size <= MEMORY_MAX_ITEMS) break;
+        if (runtime.memory.size <= MEMORY_MAX_ITEMS) break;
         if (memoryInUse(key)) continue;
-        const url = memory.get(key);
-        memory.delete(key);
+        const url = runtime.memory.get(key);
+        runtime.memory.delete(key);
         if (url) URL.revokeObjectURL(url);
         runtime.engine.dropBlob(key);
     }
@@ -254,17 +131,17 @@ function trimMemory() {
 
 function rememberMemory(key, url) {
     if (!key || !url) return;
-    memory.delete(key);
-    memory.set(key, url);
+    runtime.memory.delete(key);
+    runtime.memory.set(key, url);
     trimMemory();
 }
 
 // 命中时把它挪到队尾，淘汰才不会先删常听的句子。
 function touchMemory(key) {
-    const url = memory.get(key);
+    const url = runtime.memory.get(key);
     if (!url) return '';
-    memory.delete(key);
-    memory.set(key, url);
+    runtime.memory.delete(key);
+    runtime.memory.set(key, url);
     return url;
 }
 
@@ -273,9 +150,9 @@ function forgetCachedStat(key) {
     if (!key) return;
     const size = cacheSizes.get(key) || 0;
     cacheSizes.delete(key);
-    cachedKeys.delete(key);
+    runtime.cachedKeys.delete(key);
     cacheStats.bytes = Math.max(0, cacheStats.bytes - size);
-    cacheStats.count = cachedKeys.size;
+    cacheStats.count = runtime.cachedKeys.size;
 }
 
 // 一条语音写进库里：新条目加条数，覆盖写只改字节差。
@@ -283,15 +160,15 @@ function rememberCachedStat(key, size) {
     if (!key) return;
     const before = cacheSizes.get(key) || 0;
     cacheSizes.set(key, size || 0);
-    cachedKeys.add(key);
+    runtime.cachedKeys.add(key);
     cacheStats.bytes = Math.max(0, cacheStats.bytes - before + (size || 0));
-    cacheStats.count = cachedKeys.size;
+    cacheStats.count = runtime.cachedKeys.size;
 }
 
 function dropCachedAudio(key) {
-    const url = memory.get(key);
+    const url = runtime.memory.get(key);
     if (url) URL.revokeObjectURL(url);
-    memory.delete(key);
+    runtime.memory.delete(key);
     forgetCachedStat(key);
     audioStore.delete(key);
     runtime.engine.dropBlob(key);
@@ -310,25 +187,25 @@ function flushCacheTouch() {
     if (keys.length) audioStore.touchMany(keys).catch(() => { /* 刷时间戳失败不影响播放 */ });
 }
 function touchCacheTime(key) {
-    if (!key || !cachedKeys.has(key)) return;
+    if (!key || !runtime.cachedKeys.has(key)) return;
     touchedCache.add(key);
     if (!cacheTouchTimer) cacheTouchTimer = setTimeout(flushCacheTouch, 5000);
 }
 
-// 刷新后 memory 是空的，先把「哪些 key 本机有缓存、各占多少」读出来：
+// 刷新后 runtime.memory 是空的，先把「哪些 key 本机有缓存、各占多少」读出来：
 // 前者用来画声波，后者是缓存账目的初值。
 // 这一步没读完就排队合成就糟了：本机已经有音频的句子会被当成「没生成过」重新请求。
 let cacheReady = false;
 async function loadCachedKeys() {
     try {
         const { entries, bytes } = await audioStore.index();
-        cachedKeys.clear();
+        runtime.cachedKeys.clear();
         cacheSizes.clear();
         entries.forEach(({ key, size }) => {
-            cachedKeys.add(key);
+            runtime.cachedKeys.add(key);
             cacheSizes.set(key, size);
         });
-        cacheStats.count = cachedKeys.size;
+        cacheStats.count = runtime.cachedKeys.size;
         cacheStats.bytes = bytes;
     } catch {
         /* 缓存读不出来就当全是没生成的，照旧重扫 */
@@ -339,9 +216,6 @@ async function loadCachedKeys() {
     }
 }
 
-function isCached(key) {
-    return !!key && (memory.has(key) || cachedKeys.has(key));
-}
 
 // 刷新后第一次点：把 blob 从 IndexedDB 取回来，换成能播的 blob URL。
 async function ensureCachedUrl(key) {
@@ -354,7 +228,7 @@ async function ensureCachedUrl(key) {
             // 名单里有、库里没了（被淘汰或手动清过）：退回未生成，再点一次就走正常生成。
             forgetCachedStat(key);
             // 正排着合成时不要退回 waiting，那样气泡会在「排队中 / 生成中」之间闪一下。
-            if (!pending.has(key)) {
+            if (!runtime.pending.has(key)) {
                 bubblesByKey(key).forEach((node) => {
                     node.dataset.status = 'waiting';
                     node.removeAttribute('data-audio-url');
@@ -379,7 +253,7 @@ function paintCachedStatus() {
     let touched = false;
     document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
         const key = node.dataset.key;
-        if (!key || node.dataset.status !== 'waiting' || !cachedKeys.has(key)) return;
+        if (!key || node.dataset.status !== 'waiting' || !runtime.cachedKeys.has(key)) return;
         node.dataset.status = 'ready';
         node.classList.toggle('played', playedKeys.has(key));
         touched = true;
@@ -704,7 +578,7 @@ async function pruneAudioStore(force = false) {
     const keys = [];
     for (const item of items) {
         if (items.length - removed <= CACHE_MAX_ITEMS && left <= CACHE_MAX_BYTES) break;
-        if (!item?.key || memory.has(item.key)) continue;
+        if (!item?.key || runtime.memory.has(item.key)) continue;
         left -= item?.blob?.size || 0;
         removed += 1;
         keys.push(item.key);
@@ -748,7 +622,7 @@ function stopPlayback() {
     speechAbort.abort();
     speechAbort = new AbortController();
     genQueue.splice(0, genQueue.length);
-    pending.clear();
+    runtime.pending.clear();
     autoList.splice(0, autoList.length);
     runtime.engine.stop();
     if (audio) {
@@ -816,7 +690,7 @@ function retryDelay(error, attempt) {
 async function fetchAudio(segment) {
     const signal = speechAbort.signal;
     if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-    if (!segment.fresh && memory.has(segment.key)) return memory.get(segment.key);
+    if (!segment.fresh && runtime.memory.has(segment.key)) return runtime.memory.get(segment.key);
     let lastError = null;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
         if (signal.aborted) throw new DOMException('已取消', 'AbortError');
@@ -955,7 +829,7 @@ async function storeAudio(segment, blob) {
     const url = URL.createObjectURL(blob);
     // 切段请求出来的半句只用来拼整句，不进缓存也不占存储。
     if (segment.cache === false) return url;
-    const previous = memory.get(segment.key);
+    const previous = runtime.memory.get(segment.key);
     if (previous && previous !== url) URL.revokeObjectURL(previous);
     rememberMemory(segment.key, url);
     runtime.engine.setBlob(segment.key, blob);
@@ -1240,7 +1114,7 @@ function markPlayed(track) {
 function markReady(key, url) {
     bubblesByKey(key).forEach((node) => {
         node.dataset.status = 'ready';
-        // 播放地址只留在 memory 里，节点上不存——旧版本渲染的节点上可能还挂着，顺手清掉。
+        // 播放地址只留在 runtime.memory 里，节点上不存——旧版本渲染的节点上可能还挂着，顺手清掉。
         delete node.dataset.audioUrl;
         node.classList.remove('loading', 'error');
         node.classList.toggle('played', playedKeys.has(key));
@@ -1270,25 +1144,25 @@ function enqueueSegment(segment) {
     if (!key || speechAbort.signal.aborted) return;
     const generation = speechAbort.signal;
     if (segment.autoplay) pushAuto(segment.track || trackOfKey(key));
-    if (!segment.fresh && memory.has(key)) {
-        markReady(key, memory.get(key));
+    if (!segment.fresh && runtime.memory.has(key)) {
+        markReady(key, runtime.memory.get(key));
         considerDrain();
         return;
     }
-    if (pending.has(key)) {
+    if (runtime.pending.has(key)) {
         markQueued(key);
         return;
     }
-    pending.add(key);
+    runtime.pending.add(key);
     markQueued(key);
     genQueue.push(segment);
     if (!segment.fresh) {
         // 和 ensureCachedUrl 走同一条路：同一句并发取回时只建一个 blob URL，不会有孤儿 URL 漏着不释放。
         ensureCachedUrl(key).then((url) => {
-            if (generation.aborted || !url || !pending.has(key)) return;
+            if (generation.aborted || !url || !runtime.pending.has(key)) return;
             const index = genQueue.findIndex((item) => item.key === key);
             if (index >= 0) genQueue.splice(index, 1);
-            pending.delete(key);
+            runtime.pending.delete(key);
             markReady(key, url);
             considerDrain();
         }).catch(() => { /* 没有持久缓存就继续向网关请求 */ });
@@ -1309,7 +1183,7 @@ function revealNode(node) {
 
 async function playBubble(btn) {
     const key = btn?.dataset.key;
-    // 播放地址只从 memory 取；刷新后、或这句被 LRU 收回时，由 ensureCachedUrl 从 IndexedDB 取回来。
+    // 播放地址只从 runtime.memory 取；刷新后、或这句被 LRU 收回时，由 ensureCachedUrl 从 IndexedDB 取回来。
     let url = touchMemory(key);
     if (!url) url = await ensureCachedUrl(key);
     if (!url) return;
@@ -1351,15 +1225,15 @@ function considerDrain() {
     if (draining) return;
     const playback = playbackSettings();
     const buffer = Math.max(1, Math.min(20, Number(playback.bufferSize) || 1));
-    while (autoList.length && !memory.has(autoList[0].key) && !pending.has(autoList[0].key) && !genQueue.some((item) => item.key === autoList[0].key)) {
+    while (autoList.length && !runtime.memory.has(autoList[0].key) && !runtime.pending.has(autoList[0].key) && !genQueue.some((item) => item.key === autoList[0].key)) {
         autoList.shift();
     }
     let ready = 0;
     for (const track of autoList) {
-        if (!memory.has(track.key)) break;
+        if (!runtime.memory.has(track.key)) break;
         ready += 1;
     }
-    const busy = pumping || genQueue.length > 0 || pending.size > 0;
+    const busy = pumping || genQueue.length > 0 || runtime.pending.size > 0;
     if (!ready) return;
     if (playback.progressive) {
         if (ready < buffer && busy) return;
@@ -1377,8 +1251,8 @@ async function drainAutoplay() {
         while (autoList.length && token === playToken) {
             const track = autoList[0];
             const key = track.key;
-            if (!memory.has(key)) {
-                if (pending.has(key) || genQueue.some((item) => item.key === key)) {
+            if (!runtime.memory.has(key)) {
+                if (runtime.pending.has(key) || genQueue.some((item) => item.key === key)) {
                     await waitQueueChange();
                     continue;
                 }
@@ -1393,13 +1267,13 @@ async function drainAutoplay() {
             same.forEach((node) => node.classList.add('playing'));
             revealNode(same[0]);
             showPlayer(track);
-            await playUrl(memory.get(key), key, track.node?.dataset.effect || effectOfKey(key));
+            await playUrl(runtime.memory.get(key), key, track.node?.dataset.effect || effectOfKey(key));
             if (token === playToken) {
                 same.forEach((node) => node.classList.remove('playing', 'paused'));
                 markPlayed(track);
                 // 下一句如果已经就绪，先解码好，播完这句就能直接接上。
                 const nextKey = autoList[0]?.key;
-                if (nextKey && memory.has(nextKey)) runtime.engine.prime(nextKey, memory.get(nextKey));
+                if (nextKey && runtime.memory.has(nextKey)) runtime.engine.prime(nextKey, runtime.memory.get(nextKey));
             }
         }
     } finally {
@@ -1420,9 +1294,9 @@ async function pump() {
             const segment = genQueue.shift();
             const key = segment?.key;
             if (!key) continue;
-            if (memory.has(key) && !segment.fresh) {
-                pending.delete(key);
-                markReady(key, memory.get(key));
+            if (runtime.memory.has(key) && !segment.fresh) {
+                runtime.pending.delete(key);
+                markReady(key, runtime.memory.get(key));
                 continue;
             }
             try {
@@ -1447,7 +1321,7 @@ async function pump() {
                 });
                 reportFailure(key, message);
             } finally {
-                pending.delete(key);
+                runtime.pending.delete(key);
                 notifyQueueChange();
                 considerDrain();
             }
@@ -1608,7 +1482,7 @@ function scheduleLast(autoplay) {
     last.querySelectorAll(VOICE_NODE).forEach((btn) => {
         if (btn.dataset.settled === '0') return;
         // 「本机有缓存」但内存里没有 URL（刷新后、或被 LRU 收回）：自动朗读要主动取回来排在后面。
-        if (btn.dataset.status === 'ready' && !memory.has(btn.dataset.key)) {
+        if (btn.dataset.status === 'ready' && !runtime.memory.has(btn.dataset.key)) {
             if (!autoplay) return;
             btn.dataset.autoplay = '1';
             enqueueSegment(segmentFromButton(btn, true));
@@ -2589,9 +2463,9 @@ async function clearAudioCache() {
     if (!window.confirm('确定清空本机缓存的语音吗？')) return;
     stopPlayback();
     await audioStore.clear();
-    for (const url of memory.values()) URL.revokeObjectURL(url);
-    memory.clear();
-    cachedKeys.clear();
+    for (const url of runtime.memory.values()) URL.revokeObjectURL(url);
+    runtime.memory.clear();
+    runtime.cachedKeys.clear();
     cacheSizes.clear();
     cacheStats.count = 0;
     cacheStats.bytes = 0;

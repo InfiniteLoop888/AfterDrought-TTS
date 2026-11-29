@@ -13,6 +13,12 @@ export const runtime = {
     streaming: false,
     // 本次回复还允许合成。用户点停止、或这条消息不该读时置 false。
     speakableGeneration: true,
+    // 本机缓存里有哪些键。刷新后 memory 是空的，靠这份名单先画出声波。
+    cachedKeys: new Set(),
+    // 内存里的 blob URL。淘汰只丢这一份，IndexedDB 里还留着。
+    memory: new Map(),
+    // 正在合成的键：气泡据此显示「排队中」。
+    pending: new Set(),
 };
 
 // 合成队列以前靠每 200ms 轮询等下一句。改成「状态变了就唤醒」，省掉白等。
