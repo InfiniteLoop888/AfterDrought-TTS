@@ -129,7 +129,7 @@ function autoPlay() {
 function defaultSettings() {
     return {
         version: 2,
-        prompt: { enabled: true, depth: 1, role: 'system', content: '', builtin: true, format: DEFAULT_VOICE_FORMAT, emotionText: false },
+        prompt: { enabled: true, depth: 1, role: 'system', content: '', builtin: true, format: DEFAULT_VOICE_FORMAT, emotionText: false, textLang: 'zh' },
         playback: { scope: 'dialogue', compat: false, autoInfer: false, progressive: false, bufferSize: 5, volume: 1, rate: 1, follow: true, sfx: true },
         notify: { enabled: true, success: false, warning: true, error: true },
         regexFilters: [
@@ -267,11 +267,16 @@ function emotionTextMode() {
     return loadSettings().prompt.emotionText === true;
 }
 
+// 文本语言只改标签里念出来的那句：译文/正文保持中文，语气提示也仍然用中文写。
+function promptTextLang() {
+    return loadSettings().prompt.textLang === 'ja' ? 'ja' : 'zh';
+}
+
 /** 提示词里「第二段写什么」这一段：情绪词模式给词表，描述模式给写法示例。 */
 function emotionPromptSection() {
     if (emotionTextMode()) {
         return `语气（标签第二段写这句该怎么念）：
-写一句可执行的表演提示，告诉 TTS 这句具体怎么念。先想五个维度：情境、意图、情绪与强度、节奏与重音、身体与发声；但每条只挑最影响这句听感的两三个写，不必写全。要写成“处境/目的 + 声音选择”的具体指令，避免只写“开心、难过、温柔”这类两三个字的情绪词。长度通常二十到六十来字；同一角色的连续发言不拆组，若中途情绪变化，在提示里写清“从哪句或哪个词开始，变成什么样”。不要出现 | < >；不要用引号包整句台词，需要点重读词时直接写出该词；不要写角色名；不要在台词里用括号标情绪；拟声标记只放{文本}，不要写进语气。每条按这一句的实际情况写，不要套用同一句。
+写一句可执行的表演提示，告诉 TTS 这句具体怎么念。先想五个维度：情境、意图、情绪与强度、节奏与重音、身体与发声；但每条只挑最影响这句听感的两三个写，不必写全。要写成“处境/目的 + 声音选择”的具体指令，避免只写“开心、难过、温柔”这类两三个字的情绪词。长度通常二十到六十来字；同一角色的连续发言不拆组，若中途情绪变化，在提示里写清“从哪句或哪个词开始，变成什么样”。不要出现 | < >；不要用引号包整句台词，需要点重读词时直接写出该词；不要写角色名；不要在台词里用括号标情绪；拟声标记只放{文本}，不要写进语气。每条按这一句的实际情况写，不要套用同一句。${promptTextLang() === 'ja' ? '语气用中文写，不用翻成日语。' : ''}
 
 示例（照意思写，不要照抄）：
 仿佛正躲在隔间里，怕被外面的人听见，声音压得很低，只想快点说完。
@@ -280,6 +285,7 @@ function emotionPromptSection() {
 整体偏慢，说到现在这个词时收紧加快，停一拍，最后三个字放轻收住。
 刚跑完步，气息不稳，句尾带一点喘音，但每个字都要听清。
 先温和打趣朋友的逞强，再收起玩笑，轻声邀请对方坐下来讲。
+性感娇喘的语气，带着性欲和喘息。
 
 语气只写进标签，不要写进角色名，也不要在台词里用括号标出来。`;
     }
@@ -470,25 +476,39 @@ function dialoguePrompt() {
     const say = (role, emotion, text, translation = text) => formatExample(format.source, {
         译文: translation, 角色: role, 情绪: emotion, 文本: text,
     });
+    const ja = promptTextLang() === 'ja';
+    // 例子的第二段：日语模式念日语，译文仍是中文那句。
+    const sayBoth = (role, word, desc, zh, jp, zhLine = zh) => (ja
+        ? say(role, promptEmotion(word, desc), jp, zhLine)
+        : say(role, promptEmotion(word, desc), zh, zhLine));
+    const pick = (zh, jp) => (ja ? jp : zh);
     // 三种写错的例子是按默认模板写的，换了模板就不再举例，免得教错。
     const mistakes = format.standard ? `
 先别写这三种：
-① “我其实一直……”<tts>甘雨|${promptEmotion('难过', '难过、声音发闷，往下沉')}|……想跟你说。</tts>（半句截断，读者只看得到前半句）
-② “嗯。”“好的。”<tts>甘雨|${promptEmotion('温柔', '温柔、声音放轻，语速略慢')}|嗯。好的。</tts>（两句独立对白并成一组）
-③ 她低下头。<tts>甘雨|${promptEmotion('害羞', '害羞、声音放轻，尾音往下掉')}|“你回来了。”她低下头。</tts>（旁白混进标签，会被当成台词念）` : '';
+① “我其实一直……”<tts>甘雨|${promptEmotion('难过', '难过、声音发闷，往下沉')}|${pick('……想跟你说。', '……ずっと言いたかったんだ。')}</tts>（半句截断，读者只看得到前半句）
+② “嗯。”“好的。”<tts>甘雨|${promptEmotion('温柔', '温柔、声音放轻，语速略慢')}|${pick('嗯。好的。', 'うん。わかった。')}</tts>（两句独立对白并成一组）
+③ 她低下头。<tts>甘雨|${promptEmotion('害羞', '害羞、声音放轻，尾音往下掉')}|${pick('“你回来了。”她低下头。', '「おかえり。」彼女はうつむいた。')}</tts>（旁白混进标签，会被当成台词念）` : '';
     // 描述模式下不按情绪拆组，改在语气里写转折，例子里也教一下拟声标记。
     const textMode = emotionTextMode();
-    const rule1 = textMode
-        ? '1. 完整：译文是读者看到的那句，用引号包住、紧贴标签；文本是念出来的同一句。对白文字两边逐字一致、各写完整，不许把一句话拆成两半（前半句放译文、后半句只放标签）。{文本}里可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记，这些标记只放在文本中，不写进译文，也不改变译文与文本对白文字的一致。'
+    const rule1Body = ja
+        ? '1. 完整：译文是读者看到的那句，用引号包住、紧贴标签；文本是这句的日语说法。译文保持中文原样、不要翻译，文本用日常口语的日语把同一句说出来，意思、语气和长短都要对得上，不许漏句或另起一句（前半句放译文、后半句只放标签）；日语不要堆敬语，称呼、专有名词照原样保留。'
         : '1. 完整：译文是读者看到的那句，用引号包住、紧贴标签；文本是念出来的同一句。两边逐字一致、各写完整，不许把一句话拆成两半（前半句放译文、后半句只放标签）。';
+    const mimeNote = textMode
+        ? pick(
+            '{文本}里可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记，这些标记只放在文本中，不写进译文，也不改变译文与文本对白文字的一致。',
+            '{文本}里可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记，只放在文本中，不写进译文。',
+        )
+        : '';
+    const rule1 = rule1Body + mimeNote;
     const rule2 = textMode
         ? '2. 独立：一组只对应一个人、一段连续发言。换人、中间插旁白就另起一组；描述模式下，同一段连续发言里的情绪变化不拆组，在语气提示里写清从哪里开始、怎么变。一两个字的短答（“嗯。”）、感叹、喊叫、被打断的半句都要有标签；两句独立对白不能并成一组，也不要在标签外重复这句台词。'
         : '2. 独立：一组只对应一个人、一个情绪、一段连续发言。换人、中间插旁白、情绪变了就另起一组；一两个字的短答（“嗯。”）、感叹、喊叫、被打断的半句都要有标签；两句独立对白不能并成一组，也不要在标签外重复这句台词。';
+    const rule3 = `3. 隔离：动作、神态、环境、心理活动都是旁白，留在正文，不进引号也不进标签。标签里不要出现 | < >${ja ? '' : ' 。'}`;
     const longLine = textMode
         ? '长台词不用拆组，保持同一人的连续发言完整；描述模式下可在语气提示里写清楚情绪从哪里开始变化、变成什么样。不要为了格式把一句独白切成碎句，也不要拆成多组。'
         : '长台词按呼吸停顿和情绪转折拆组（一口气念不完才拆），一组大致不超过六十来字；不要为了凑字数把一句独白切成碎句，情绪中途真的变了才另起一组。';
     const breathExample = textMode
-        ? `\n她低头笑了一下。${say('甘雨', '温柔、声音放轻，先轻轻笑一声再开口，尾音柔和收住', '[轻笑]你回来了。', '你回来了。')}\n`
+        ? `\n她低头笑了一下。${sayBoth('甘雨', '温柔', '温柔、声音放轻，先轻轻笑一声再开口，尾音柔和收住', '[轻笑]你回来了。', '[轻笑]ただいま。', '你回来了。')}\n`
         : '';
     return `[对白语音标记]
 每句说出口的对白都写成这一整组：正文里的引号 + 紧跟的标签。
@@ -496,7 +516,7 @@ ${format.source}
 
 ${rule1}
 ${rule2}
-3. 隔离：动作、神态、环境、心理活动都是旁白，留在正文，不进引号也不进标签。标签里不要出现 | < > 。
+${rule3}
 
 不要为了凑格式改剧情、改台词或改人物说话方式。
 
@@ -511,10 +531,10 @@ ${emotionPromptSection()}
 ${longLine}
 
 示例（旁白留在正文，每句对白各自一组）：
-她把目光挪开，手指绞着衣袖。${say('甘雨', promptEmotion('害羞', '害羞、声音放轻，尾音往下掉，像在藏着什么'), '你、你怎么突然说这种话……')}她停顿了一下，恢复平日的语气。${say('甘雨', promptEmotion('平静', '平稳、克制，像结束一天工作后的放松'), '今天的工作终于结束了。')}甘雨轻轻点头，声音放柔了些。${say('甘雨', promptEmotion('温柔', '温柔、声音放柔，语速略慢，带一点安抚的意味'), '嗯，那我们走吧。')}
+她把目光挪开，手指绞着衣袖。${sayBoth('甘雨', '害羞', '害羞、声音放轻，尾音往下掉，像在藏着什么', '你、你怎么突然说这种话……', 'あ、な、なんで急にそんなこと言うの……')}她停顿了一下，恢复平日的语气。${sayBoth('甘雨', '平静', '平稳、克制，像结束一天工作后的放松', '今天的工作终于结束了。', '今日の仕事、やっと終わりだね。')}甘雨轻轻点头，声音放柔了些。${sayBoth('甘雨', '温柔', '温柔、声音放柔，语速略慢，带一点安抚的意味', '嗯，那我们走吧。', 'うん、じゃあ行こうか。')}
 
 同一段里夹旁白也照这个写：
-${say('胡桃', promptEmotion('惊喜', '惊喜、起音上扬，语速略快，带一点没料到的雀跃'), '专程来找我的？')}胡桃一把推开两扇门板，双马尾晃了晃。${say('胡桃', promptEmotion('调皮', '调皮、轻快，带一点恶作剧的笑意'), '快请进快请进！')}
+${sayBoth('胡桃', '惊喜', '惊喜、起音上扬，语速略快，带一点没料到的雀跃', '专程来找我的？', 'わざわざ会いに来てくれたの？')}胡桃一把推开两扇门板，双马尾晃了晃。${sayBoth('胡桃', '调皮', '调皮、轻快，带一点恶作剧的笑意', '快请进快请进！', 'はいはい、上がって上がって！')}
 ${breathExample}${mistakes}
 
 正文里不要解释格式，不要用代码块包台词，不要输出核对过程。预设、角色卡、状态栏、选项、思考过程、变量更新照常完整输出，不要因为加标签而省略或改写。`.trim();
@@ -525,14 +545,20 @@ ${breathExample}${mistakes}
 function freeDialoguePrompt(format) {
     const say = (role, emotion, text) => formatExample(format.source, { 角色: role, 情绪: emotion, 文本: text });
     const textMode = emotionTextMode();
-    const tagNote = textMode
-        ? `标签里依次写角色、语气、文本：角色用显示名，语气写这句该怎么念，文本是真正要念的那句，可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记（只写进文本，不写进正文那句）。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词和拟声标记，不要换成另一句话。一句一个标签：换人、中间插旁白就另起一个；同一段连续发言里的情绪变化不拆开，写进语气提示里。标签里不要出现 | < > 。`
-        : '标签里依次写角色、情绪、文本：角色用显示名，情绪从下表单选，文本是真正要念的那句。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词，不要换成另一句话。一句一个标签：换人、中间插旁白、情绪变了就另起一个；一两个字的短答、感叹、喊叫、被打断的半句都要配。标签里不要出现 | < > 。';
+    const ja = promptTextLang() === 'ja';
+    const pick = (zh, jp) => (ja ? jp : zh);
+    const banned = `标签里不要出现 | < >${ja ? '' : ' 。'}`;
+    const langNote = ja
+        ? '文本用日常口语的日语写，正文那句保持中文不翻译，两边意思对得上就行，不要求逐字相同；称呼、专有名词照原样保留。'
+        : '';
+    const tagNote = `${textMode
+        ? '标签里依次写角色、语气、文本：角色用显示名，语气写这句该怎么念，文本是真正要念的那句，可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记（只写进文本，不写进正文那句）。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词和拟声标记，不要换成另一句话。一句一个标签：换人、中间插旁白就另起一个；同一段连续发言里的情绪变化不拆开，写进语气提示里。'
+        : '标签里依次写角色、情绪、文本：角色用显示名，情绪从下表单选，文本是真正要念的那句。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词，不要换成另一句话。一句一个标签：换人、中间插旁白、情绪变了就另起一个；一两个字的短答、感叹、喊叫、被打断的半句都要配。'}${langNote}${banned}`;
     const longLine = textMode
         ? '长台词不用拆组，保持同一人的连续发言完整，每句后面各配一个标签；情绪从哪里开始变化、变成什么样，写进语气提示里。'
         : '长台词按呼吸停顿和情绪转折拆，一组大致不超过六十来字，每句后面各配一个标签。';
     const breathExample = textMode
-        ? `\n她低头笑了一下。\n“你回来了。”${say('甘雨', '温柔、声音放轻，先轻轻笑一声再开口，尾音柔和收住', '[轻笑]你回来了。')}`
+        ? `\n她低头笑了一下。\n${pick('“你回来了。”', '“おかえり。”')}${say('甘雨', '温柔、声音放轻，先轻轻笑一声再开口，尾音柔和收住', pick('[轻笑]你回来了。', '[轻笑]ただいま。'))}`
         : '';
     return `[对白语音标记]
 对白照常写在正文里（用 “” 或「」包住），引号后紧跟一个语音标签；旁白、动作保持原样：
@@ -552,9 +578,9 @@ ${longLine}
 
 示例：
 她停顿了一下，恢复了平日的语气。
-“今天的工作终于结束了。”${say('甘雨', promptEmotion('平静', '平稳、克制，像结束一天工作后的放松'), '今天的工作终于结束了。')}
+${pick('“今天的工作终于结束了。”', '“今日の仕事、やっと終わりだね。”')}${say('甘雨', promptEmotion('平静', '平稳、克制，像结束一天工作后的放松'), pick('今天的工作终于结束了。', '今日の仕事、やっと終わりだね。'))}
 甘雨轻轻点头，声音也放柔了些。
-“嗯，那我们走吧。”${say('甘雨', promptEmotion('温柔', '温柔、声音放柔，语速略慢，带一点安抚的意味'), '嗯，那我们走吧。')}
+${pick('“嗯，那我们走吧。”', '“うん、じゃあ行こうか。”')}${say('甘雨', promptEmotion('温柔', '温柔、声音放柔，语速略慢，带一点安抚的意味'), pick('嗯，那我们走吧。', 'うん、じゃあ行こうか。'))}
 ${breathExample}
 
 正文里不要解释格式，不要用代码块包台词，不要输出核对过程。预设、角色卡、状态栏、选项、思考过程、变量更新照常完整输出，不要因为加标签而省略或改写。`.trim();
@@ -2691,6 +2717,7 @@ function paintControls() {
     setValue('render', renderMode());
     setValue('prompt-enabled', settings.prompt.enabled !== false);
     setValue('prompt-emotion-text', settings.prompt.emotionText === true);
+    setValue('prompt-text-lang', promptTextLang());
     setValue('prompt-depth', settings.prompt.depth ?? 1);
     setValue('prompt-role', settings.prompt.role || 'system');
     setValue('prompt-format', settings.prompt.format || DEFAULT_VOICE_FORMAT);
@@ -3363,6 +3390,10 @@ function promptModule() {
     depth.dataset.tad = 'prompt-depth';
     depthLabel.append(depth);
     const role = selectField('注入角色', 'prompt-role', [['system', 'System'], ['user', 'User'], ['assistant', 'Assistant']]);
+    const lang = selectField('念白语言', 'prompt-text-lang', [['zh', '中文'], ['ja', '日语（正文仍是中文）']]);
+    const langHint = document.createElement('div');
+    langHint.className = 'tad-hint';
+    langHint.textContent = '只改标签里念出来的那句：选日语时正文/译文照旧写中文，模型会把文本写成日语，语气描述仍是中文。';
     const formatLabel = document.createElement('label');
     formatLabel.className = 'tad-field';
     formatLabel.append(document.createTextNode('台词格式'));
@@ -3395,6 +3426,9 @@ function promptModule() {
     });
     depth.addEventListener('change', () => commitSettings({ prompt: { depth: Math.max(0, Number(depth.value) || 0) } }));
     role.querySelector('select').addEventListener('change', (event) => commitSettings({ prompt: { role: event.target.value } }));
+    lang.querySelector('select').addEventListener('change', (event) => {
+        commitSettings({ prompt: { textLang: event.target.value === 'ja' ? 'ja' : 'zh' } });
+    });
     formatInput.addEventListener('change', () => {
         const value = formatInput.value.trim() || DEFAULT_VOICE_FORMAT;
         const problem = formatProblem(value);
@@ -3411,7 +3445,7 @@ function promptModule() {
         commitSettings({ prompt: builtin ? { builtin: true, content: '' } : { builtin: false, content: content.value } });
     });
     reset.addEventListener('click', () => commitSettings({ prompt: { builtin: true, content: '' } }));
-    box.append(switches, emotionHint, depthLabel, role, formatLabel, formatHint, content, state, reset);
+    box.append(switches, emotionHint, depthLabel, role, lang, langHint, formatLabel, formatHint, content, state, reset);
     return box;
 }
 
