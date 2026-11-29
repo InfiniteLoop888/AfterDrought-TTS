@@ -23,6 +23,8 @@ export const runtime = {
     speechAbort: new AbortController(),
     // 正在合成的键：气泡据此显示「排队中」。
     pending: new Set(),
+    // 流式输出时记「这个 key 第一次出现是什么时候」：稳够一段时间才派发合成。
+    streamSeen: new Map(),
     // 合成队列、自动朗读队列、已播过的键：缓存淘汰要避开它们，播放要推进它们。
     genQueue: [],
     autoList: [],

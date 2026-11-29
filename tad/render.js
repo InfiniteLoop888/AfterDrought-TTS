@@ -5,8 +5,13 @@
 // 所以正文控件的锚点一律用 data-*：DOMPurify 不动 data 属性，class 在 1.19 里保不住。
 
 import { runtime, notifyQueueChange } from './state.js';
-import { cssEscape } from './text.js';
-import { bubbleKey, keptFromNode } from './voice.js';
+import { parseDialogueLines } from './parse.js';
+import { markLine } from './mark.js';
+import { notify } from './notify.js';
+import { canonicalSpeaker, gatewayCharacters } from './roster.js';
+import { renderMode, voiceFormat } from './settings.js';
+import { cssEscape, escapeHtmlAttr } from './text.js';
+import { bubbleKey, keptFromNode, buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner, speakerKnown, warnUnknownSpeaker } from './voice.js';
 import { dropCachedAudio, forgetVoice } from './cache.js';
 
 export const VOICE_NODE = '[data-tad="voice"]';
@@ -109,4 +114,57 @@ export function dropSpoken(spoken) {
 // 控件当前显示的那句译文：和退回纯文本用的是同一份，换形态时原样搬过去。
 export function voiceDisplayOf(node) {
     return keptFromNode(node);
+}
+
+// ---------- 正文里的语音标记 → 控件 HTML ----------
+
+// 一组语音标记：正文按行切成「旁白 + 标记 + 旁白 …」，控件 HTML 单独留在 controls 里，
+// 等酒馆格式化完再由 waveMarks 换回去。
+export function markSpeech(source, streaming = false) {
+    const { lines, problems } = parseDialogueLines(source, { streaming, format: voiceFormat() });
+    reportDialogueProblems(problems);
+    if (!lines.length) return null;
+    const controls = [];
+    let marked = '';
+    let at = 0;
+    for (const line of lines) {
+        marked += source.slice(at, line.start);
+        controls.push(lineVoiceHtml(line));
+        const inner = lineIsInner(line);
+        // 自由格式且正文里没有可取的显示句时不重复写一遍，只挂控件。
+        const display = line.tagOnly ? '' : presentDialogue(line.translation || line.text, inner);
+        marked += markLine(controls.length - 1, escapeHtmlAttr(display));
+        at = line.end;
+    }
+    return { text: marked + source.slice(at), controls };
+}
+
+// 标签没认出来时给一次提示，别让用户对着一堆原始括号猜。60 秒内不重复。
+let lastProblemAt = 0;
+let lastProblemText = '';
+
+export function reportDialogueProblems(problems) {
+    if (!problems.length) return;
+    const unique = [...new Set(problems)];
+    const text = unique.slice(0, 3).join('；');
+    if (text === lastProblemText && Date.now() - lastProblemAt < 60000) return;
+    lastProblemAt = Date.now();
+    lastProblemText = text;
+    console.info('[AfterDrought TTS] 未识别的语音标记：', unique);
+    notify('warning', `有语音标记没认出来：${text}`);
+}
+
+export function lineVoiceHtml(line) {
+    const speaker = canonicalSpeaker(line.speaker);
+    const inner = lineIsInner(line);
+    const shown = line.tagOnly ? '' : (line.translation || line.text);
+    // 角色表里查不到这个人时，以前整句退成纯文本——读者只会看到「没有气泡也没有请求」。
+    // 现在照挂气泡，点下去让网关自己报错，同时提示一次是哪个名字对不上。
+    if (gatewayCharacters.length && !speakerKnown(speaker)) warnUnknownSpeaker(speaker);
+    if (renderMode() === 'line') {
+        const display = shown ? presentDialogue(shown, inner) : '';
+        return buildLineHtml(speaker, line.emotion, line.text, line.settled, { display, inner });
+    }
+    // 气泡模式：先显示那句译文（没有译文就显示念的那句），气泡跟在后面。
+    return `${spokenColor(escapeHtmlAttr(presentDialogue(shown, inner)), inner)} ${buildBubbleHtml(speaker, line.emotion, line.text, line.settled, inner)}`;
 }

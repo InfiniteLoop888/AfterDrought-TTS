@@ -1,18 +1,20 @@
 import { eventSource, event_types } from '../../../../script.js';
-import { compileFormat, DEFAULT_VOICE_FORMAT, formatProblem, hasBracketLine, parseDialogueLines, splitSentences } from './tad/parse.js';
-import { markLine, waveMarks } from './tad/mark.js';
+import { DEFAULT_VOICE_FORMAT, formatProblem, parseDialogueLines } from './tad/parse.js';
+import { waveMarks } from './tad/mark.js';
 import { audioStore } from './tad/store.js';
 import { runtime } from './tad/state.js';
 import { hooks } from './tad/hooks.js';
-import { chatContext, currentCharacterName } from './tad/chat.js';
+import { chatContext } from './tad/chat.js';
 import { gatewayCharacters, loadGatewayCharacters, watchGatewayCharacters, canonicalSpeaker } from './tad/roster.js';
 import { loadEmotionNames, dialoguePrompt, applyDialoguePrompt } from './tad/prompt.js';
-import { notify, applyRegexFilters } from './tad/notify.js';
-import { bubbleKey, buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner, speakerKnown, warnUnknownSpeaker } from './tad/voice.js';
-import { dropCachedAudio, touchMemory, rememberCachedStat, flushCacheTouch, loadCachedKeys, ensureCachedUrl, pruneAudioStore, isCacheReady } from './tad/cache.js';
+import { notify } from './tad/notify.js';
+import { bubbleKey, buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner } from './tad/voice.js';
+import { dropCachedAudio, touchMemory, rememberCachedStat, flushCacheTouch, loadCachedKeys, ensureCachedUrl, pruneAudioStore } from './tad/cache.js';
 import { cancelRemote } from './tad/net.js';
-import { VOICE_NODE, bubblesByKey, markWaiting, markReady, paintCachedStatus, refreshVoiceKeys, releaseVoiceNode, dropSpoken, voiceDisplayOf } from './tad/render.js';
-import { stopPlayback, playBubble, playFromNode, enqueue, enqueueSegment, pump, pushAuto, setPlayList, trackOf, trackOfKey, segmentFromButton, paintProgress, togglePause, stepPlay, bindPlayerBar } from './tad/player.js';
+import { VOICE_NODE, bubblesByKey, markWaiting, markReady, paintCachedStatus, refreshVoiceKeys, releaseVoiceNode, dropSpoken, voiceDisplayOf, markSpeech, lineVoiceHtml } from './tad/render.js';
+import { looksLikeVoice } from './tad/detect.js';
+import { generating, replyStreaming, lastMesText, queueLastMessage, mountFullButtons, scheduleLast, queueLastPending, queueStreamStable } from './tad/feed.js';
+import { stopPlayback, playBubble, playFromNode, enqueue, pump, paintProgress, togglePause, stepPlay, bindPlayerBar } from './tad/player.js';
 import {
     STORAGE,
     SYNCED_KEYS,
@@ -63,15 +65,7 @@ function applyFabVisibility() {
 
 
 
-function generating() {
-    const stop = document.querySelector('#mes_stop');
-    if (!stop) return false;
-    return getComputedStyle(stop).display !== 'none';
-}
 
-function replyStreaming() {
-    return runtime.streaming || generating();
-}
 
 // 流式增量里模型偶尔把词拆成“顶-撞”“喘-息”，定稿时这根连线又被预设正则去掉；
 // 键跟着文本变，同一句就会白合成一次。夹在字词中间的连接符一律当作不存在：
@@ -167,56 +161,8 @@ function reclaimPlainMessages() {
 }
 
 
-// 一组语音标记：正文按行切成「旁白 + 标记 + 旁白 …」，控件 HTML 单独留在 controls 里，
-// 等酒馆格式化完再由 waveMarks 换回去。
-function markSpeech(source, streaming = false) {
-    const { lines, problems } = parseDialogueLines(source, { streaming, format: voiceFormat() });
-    reportDialogueProblems(problems);
-    if (!lines.length) return null;
-    const controls = [];
-    let marked = '';
-    let at = 0;
-    for (const line of lines) {
-        marked += source.slice(at, line.start);
-        controls.push(lineVoiceHtml(line));
-        const inner = lineIsInner(line);
-        // 自由格式且正文里没有可取的显示句时不重复写一遍，只挂控件。
-        const display = line.tagOnly ? '' : presentDialogue(line.translation || line.text, inner);
-        marked += markLine(controls.length - 1, escapeHtmlAttr(display));
-        at = line.end;
-    }
-    return { text: marked + source.slice(at), controls };
-}
 
-// 标签没认出来时给一次提示，别让用户对着一堆原始括号猜。60 秒内不重复。
-let lastProblemAt = 0;
-let lastProblemText = '';
 
-function reportDialogueProblems(problems) {
-    if (!problems.length) return;
-    const unique = [...new Set(problems)];
-    const text = unique.slice(0, 3).join('；');
-    if (text === lastProblemText && Date.now() - lastProblemAt < 60000) return;
-    lastProblemAt = Date.now();
-    lastProblemText = text;
-    console.info('[AfterDrought TTS] 未识别的语音标记：', unique);
-    notify('warning', `有语音标记没认出来：${text}`);
-}
-
-function lineVoiceHtml(line) {
-    const speaker = canonicalSpeaker(line.speaker);
-    const inner = lineIsInner(line);
-    const shown = line.tagOnly ? '' : (line.translation || line.text);
-    // 角色表里查不到这个人时，以前整句退成纯文本——读者只会看到「没有气泡也没有请求」。
-    // 现在照挂气泡，点下去让网关自己报错，同时提示一次是哪个名字对不上。
-    if (gatewayCharacters.length && !speakerKnown(speaker)) warnUnknownSpeaker(speaker);
-    if (renderMode() === 'line') {
-        const display = shown ? presentDialogue(shown, inner) : '';
-        return buildLineHtml(speaker, line.emotion, line.text, line.settled, { display, inner });
-    }
-    // 气泡模式：先显示那句译文（没有译文就显示念的那句），气泡跟在后面。
-    return `${spokenColor(escapeHtmlAttr(presentDialogue(shown, inner)), inner)} ${buildBubbleHtml(speaker, line.emotion, line.text, line.settled, inner)}`;
-}
 
 // <tts> 不是标准标签，酒馆格式化正文时会把它剥掉，DOM 里只剩「角色|情绪|文本」这串裸文字。
 // 所以带标签的楼层从原始消息重画：先换成标记，过一遍酒馆的格式化，再把标记换回语音控件。
@@ -343,243 +289,22 @@ function isTypingTarget(node) {
 }
 
 
-function lastMesText() {
-    const nodes = document.querySelectorAll('.mes_text');
-    return nodes.length ? nodes[nodes.length - 1] : null;
-}
 
-// DOM 里没有控件时（比如刚编辑过的楼层），从原始正文里现拼一份出来，顺序和正文一致。
-function segmentsFromPlain(text) {
-    const marked = markSpeech(applyRegexFilters(text));
-    if (!marked) return [];
-    const holder = document.createElement('div');
-    holder.innerHTML = marked.controls.join('');
-    return [...holder.querySelectorAll(VOICE_NODE)].map((node) => ({
-        key: node.dataset.key,
-        speaker: node.dataset.voiceName,
-        emotion: node.dataset.voiceEmotion || 'default',
-        effect: node.dataset.effect || '',
-        text: node.dataset.text,
-        fresh: false,
-        autoplay: false,
-    }));
-}
 
-const SPEECH_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'" };
 
-function decodeSpeechEntities(text) {
-    return String(text || '').replace(/&(#?\w+);/g, (match, name) => SPEECH_ENTITIES[name] ?? match);
-}
 
-// 念的文本要去掉排版符号：HTML、代码块、Markdown、表格、分隔线、列表符号。
-function stripForSpeech(html) {
-    const plain = String(html || '')
-        .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-        .replace(/```[\s\S]*?```/g, ' ')
-        .replace(/~~~[\s\S]*?~~~/g, ' ')
-        .replace(/<(?:br|\/p|\/div|\/li|\/h[1-6]|\/tr)\b[^>]*>/gi, '\n')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-        .replace(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/gm, ' ')
-        .replace(/^\s*\|.*\|\s*$/gm, ' ')
-        .replace(/^\s*(?:[-*+]|\d+[.、)])\s+/gm, '')
-        .replace(/^\s*>\s?/gm, '')
-        .replace(/[*_~`#>|]+/g, ' ')
-        .replace(/[ \t]+/g, ' ')
-        .replace(/\n{2,}/g, '\n');
-    return decodeSpeechEntities(plain).trim();
-}
 
-function markupToSpeech(text) {
-    const source = applyRegexFilters(String(text || ''))
-        .replace(/<(tucao|advice|think)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-    // 每句台词只念标签里的文本。line.start 已经把前面那句译文圈进去了（自由格式只圈标签），
-    // 所以直接按区间替换成念的文本，一句不会念两遍，也不挑模板。
-    const { lines } = parseDialogueLines(source, { format: voiceFormat() });
-    let spoken = '';
-    let at = 0;
-    for (const line of lines) {
-        spoken += source.slice(at, line.start);
-        spoken += line.text ? `\n${line.text}\n` : ' ';
-        at = line.end;
-    }
-    return stripForSpeech(spoken + source.slice(at));
-}
 
-function fullSegments(text, speaker) {
-    const who = canonicalSpeaker(speaker);
-    return splitSentences(markupToSpeech(text)).map((line) => ({
-        key: bubbleKey(who, 'default', line),
-        speaker: who,
-        emotion: 'default',
-        text: line,
-        fresh: false,
-        autoplay: false,
-    }));
-}
 
-function queueMessage(mes, autoplay, full = false) {
-    if (!enabled() || !mes || mes.getAttribute('is_user') === 'true') return;
-    stopPlayback();
-    const id = Number(mes.getAttribute('mesid'));
-    const entry = chatContext()?.chat?.[id];
-    const raw = typeof entry?.mes === 'string' ? entry.mes : (mes.querySelector('.mes_text')?.innerText || '');
-    const speaker = String(entry?.name || currentCharacterName() || '').trim();
-    if (!speaker || (gatewayCharacters.length && !speakerKnown(speaker))) {
-        notify('warning', speaker ? `${speaker} 没有配音` : '没有可朗读的内容');
-        return;
-    }
-    const segments = (full || fullScope()) ? fullSegments(raw, speaker) : segmentsFromPlain(raw);
-    if (!segments.length) {
-        notify('warning', '没有可朗读的内容');
-        return;
-    }
-    runtime.readingMes = mes;
-    // 整楼连播时先记下句子顺序，播放条才能上一句/下一句。
-    setPlayList(segments.map((segment) => trackOfKey(segment.key)));
-    segments.forEach((segment) => enqueueSegment({ ...segment, autoplay: !!autoplay }));
-}
 
-function queueLastMessage(autoplay) {
-    const mes = [...document.querySelectorAll('#chat .mes')].pop();
-    queueMessage(mes, autoplay, fullScope());
-}
 
-function mountFullButtons() {
-    const active = enabled() && fullScope();
-    document.querySelectorAll('#chat .mes').forEach((mes) => {
-        const existing = mes.querySelector('.tad-full-play');
-        if (!active || mes.getAttribute('is_user') === 'true') {
-            existing?.remove();
-            return;
-        }
-        const row = mes.querySelector('.mes_buttons');
-        if (!row || existing) return;
-        const btn = document.createElement('div');
-        btn.className = 'mes_button tad-full-play';
-        btn.title = '朗读这条消息';
-        const icon = document.createElement('i');
-        icon.className = 'fa-solid fa-volume-high';
-        btn.append(icon);
-        btn.addEventListener('click', (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (runtime.readingMes === mes) {
-                stopPlayback();
-                return;
-            }
-            queueMessage(mes, true, true);
-        });
-        row.append(btn);
-    });
-}
 
-// 句子已经在合成队列里（流式期间提前排过队），自动朗读不能因为 enqueue 被 queued 挡掉
-// 就漏播：这里补一个自动播放位。同一句只推一次，免得播两遍。
-function promoteAuto(btn) {
-    const key = btn?.dataset?.key;
-    if (!key) return;
-    if (autoList.some((item) => item.key === key)) return;
-    pushAuto(trackOf(btn));
-}
 
-function scheduleLast(autoplay) {
-    if (!enabled()) return;
-    const last = lastMesText();
-    if (!last) return;
-    last.querySelectorAll(VOICE_NODE).forEach((btn) => {
-        if (btn.dataset.settled === '0') return;
-        // 「本机有缓存」但内存里没有 URL（刷新后、或被 LRU 收回）：自动朗读要主动取回来排在后面。
-        if (btn.dataset.status === 'ready' && !runtime.memory.has(btn.dataset.key)) {
-            if (!autoplay) return;
-            btn.dataset.autoplay = '1';
-            enqueueSegment(segmentFromButton(btn, true));
-            return;
-        }
-        if (autoplay && btn.dataset.status !== 'ready' && btn.dataset.status !== 'error') btn.dataset.autoplay = '1';
-        if (btn.dataset.status === 'waiting') enqueue(btn, { autoplay });
-        else if (autoplay && btn.dataset.status === 'queued') promoteAuto(btn);
-    });
-    pump();
-}
 
-// 刷新页面 / 切聊天进楼之后要排的只有「最后一楼」：历史楼层里没生成过的句子读者没
-// 打开就不该替他花网关，而最后一楼正是接下来要读的那一条，提前合成好，点一下就有声。
-// 这里只入队不播放（autoplay=false），要不要出声由读者点，或者自动朗读设置决定。
-// 酒馆把楼层渲染出来是异步的，首屏拿不到 .mes_text 就短间隔重试，最多约 5 秒。
-let pendingLastTimer = 0;
-const PENDING_LAST_RETRIES = 8;
-function queueLastPending(attempt = 0) {
-    clearTimeout(pendingLastTimer);
-    if (!enabled() || generating()) return;
-    const last = lastMesText();
-    // 缓存清单没读完之前别下结论：那一楼可能本来就有音频，排上去等于白合成一遍。
-    if (!isCacheReady() || !last || !last.querySelector(VOICE_NODE)) {
-        if (attempt >= PENDING_LAST_RETRIES) return;
-        pendingLastTimer = setTimeout(() => queueLastPending(attempt + 1), 600);
-        return;
-    }
-    scheduleLast(false);
-}
 
-// 流式输出时同一句话会随着 token 一直变长，而缓存键由文本拼出来——文本一变就是另一句。
-// 所以这里只给「同一个 key 连续扫描都在、并且至少稳了这么久」的句子派发：半截台词不会
-// 骗走请求，已定稿的句子又能边生成边合成。生成结束时 GENERATION_ENDED 仍会兜底排一遍。
-const STREAM_STABLE_MS = 300;
-let streamSeen = new Map(); // key → 第一次看到它的时间戳
 
-function queueStreamStable() {
-    if (!enabled() || !replyStreaming()) return;
-    const last = lastMesText();
-    if (!last) return;
-    const now = Date.now();
-    const seen = new Map();
-    last.querySelectorAll(VOICE_NODE).forEach((btn) => {
-        if (btn.dataset.settled === '0' || btn.dataset.status !== 'waiting') return;
-        const key = btn.dataset.key;
-        if (!key) return;
-        const firstSeen = streamSeen.get(key);
-        // 这一轮才冒出来的句子先记账不下发，等下一次扫描还是同一句话才认它定稿。
-        if (firstSeen === undefined) {
-            seen.set(key, now);
-            return;
-        }
-        seen.set(key, firstSeen);
-        if (now - firstSeen < STREAM_STABLE_MS) return;
-        // 流式中途只入队不播放，免得正文还在写就出声；自动朗读由生成结束统一接管。
-        enqueue(btn, { autoplay: false });
-    });
-    streamSeen = seen;
-}
 
-// 楼层里有没有语音标签。标准形状只认 <tts>；换了自定义模板就按模板里第一段固定文字找，
-// 不再要求那段必须长成 HTML 标签——`【{角色}, {情绪}】…` 这种模板以前一律判成「没有标记」，
-// 于是整楼既不渲染也不入队。
-function literalAppears(raw, literal) {
-    const base = String(literal || '').trim();
-    if (!base) return false;
-    const variants = new Set([base]);
-    if (base.includes('|')) variants.add(base.replace(/\|/g, '｜'));
-    if (base.includes('｜')) variants.add(base.replace(/｜/g, '|'));
-    return [...variants].some((part) => part && raw.includes(part));
-}
 
-// 只认完整的 `<tts>` 会漏两种常见写法：模型抄成 `<tts >`（多一个空格），
-// 以及边生成边显示时还没写完的 `<tts`。漏掉的后果是整楼既不渲染也不入队，还一句提示都没有。
-const TTS_OPEN = /<(?:i-)?tts(?=[\s/>]|$)/i;
-
-function looksLikeVoice(raw) {
-    if (!raw) return false;
-    if (TTS_OPEN.test(raw)) return true;
-    const format = compileFormat(voiceFormat());
-    // 标准形状除了 `<tts>` 还接受 `[甘雨, 害羞] "……"`：只认标签会把模型最常见的写法拦在门外。
-    if (format.standard) return hasBracketLine(raw);
-    const literal = format.literals.map((part) => String(part || '')).find((part) => part.trim());
-    // 模板里连一段固定文字都没有时判断不了，交给解析器去看。
-    if (!literal) return true;
-    return literalAppears(raw, literal);
-}
 
 // 一次性自检：正文没被改写时，先看这几项，省得来回猜是开关、兼容模式还是酒馆接口拿不到。
 function logSelfCheck() {
@@ -2273,7 +1998,7 @@ function init() {
         eventSource.on(event_types.GENERATION_ENDED, () => {
             runtime.streaming = false;
             // 这一轮的「定稿账目」到此作废，下一轮从头记。
-            streamSeen.clear();
+            runtime.streamSeen.clear();
             runtime.speakableGeneration = enabled();
             if (!enabled()) return;
             const autoplay = autoPlay();
@@ -2295,7 +2020,7 @@ function init() {
     if (event_types.GENERATION_STARTED) {
         eventSource.on(event_types.GENERATION_STARTED, async (type) => {
             runtime.streaming = type !== 'quiet';
-            streamSeen.clear();
+            runtime.streamSeen.clear();
             runtime.speakableGeneration = enabled() && type !== 'quiet';
             if (enabled()) await loadGatewayCharacters();
             applyDialoguePrompt();
@@ -2306,7 +2031,7 @@ function init() {
             runtime.streaming = false;
             stopPlayback();
             hookControls.clear();
-            streamSeen.clear();
+            runtime.streamSeen.clear();
             applyDialoguePrompt();
             scheduleScan();
             // 换聊天等于换「最后一楼」：同样只给那一楼补排，历史楼层不动。
