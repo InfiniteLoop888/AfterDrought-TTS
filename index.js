@@ -11,6 +11,7 @@ import { notify, reportFailure, applyRegexFilters } from './tad/notify.js';
 import { bubbleKey, buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner, speakerKnown, warnUnknownSpeaker, keptFromNode } from './tad/voice.js';
 import { forgetVoice, dropCachedAudio, touchMemory, rememberCachedStat, flushCacheTouch, touchCacheTime, loadCachedKeys, ensureCachedUrl, pruneAudioStore, isCacheReady } from './tad/cache.js';
 import { fetchAudio, cancelRemote, SkipVoice } from './tad/net.js';
+import { VOICE_NODE, bubblesByKey, effectOfKey, markWaiting, markReady, markQueued, paintCachedStatus, refreshVoiceKeys } from './tad/render.js';
 import {
     STORAGE,
     SYNCED_KEYS,
@@ -34,12 +35,11 @@ import {
     voiceFormat,
     promptTextLang,
 } from './tad/settings.js';
-import { escapeHtmlAttr, cssEscape, htmlToNodes } from './tad/text.js';
+import { escapeHtmlAttr, htmlToNodes } from './tad/text.js';
 import { sniffAudioExt, safeFilePart, shortHash } from './tad/blob.js';
 
 // 酒馆 1.19 的 MESSAGE_SANITIZE 会给正文里的每个 class 加 custom- 前缀（只放行 fa-/note-/monospace），
 // 所以正文控件的锚点一律用 data-*：DOMPurify 不动 data 属性，class 在 1.19 里保不住。
-const VOICE_NODE = '[data-tad="voice"]';
 const LONG_PRESS_MS = 550;
 
 // 内存里的 blob URL 会一直占着音频数据，不设上限的话聊一晚上能涨到几百 MB。
@@ -97,35 +97,7 @@ function pushAuto(track) {
 
 
 
-// 名单到手或角色表刚刷新过：把还停在 waiting 的气泡按缓存补成 ready。
-function paintCachedStatus() {
-    let touched = false;
-    document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
-        const key = node.dataset.key;
-        if (!key || node.dataset.status !== 'waiting' || !runtime.cachedKeys.has(key)) return;
-        node.dataset.status = 'ready';
-        node.classList.toggle('played', playedKeys.has(key));
-        touched = true;
-    });
-    if (touched) notifyQueueChange();
-}
 
-function refreshVoiceKeys() {
-    document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
-        const next = bubbleKey(
-            node.dataset.voiceName,
-            node.dataset.voiceEmotion || 'default',
-            node.dataset.text || '',
-        );
-        if (!node.dataset.key || node.dataset.key === next) return;
-        dropCachedAudio(node.dataset.key);
-        node.dataset.key = next;
-        node.dataset.status = 'waiting';
-        node.removeAttribute('data-audio-url');
-        node.classList.remove('loading', 'playing', 'error', 'paused', 'played');
-    });
-    paintCachedStatus();
-}
 
 function releaseVoiceNode(node) {
     const plain = document.createElement('span');
@@ -473,24 +445,6 @@ async function playUrl(url, key = '', effect = '') {
     });
 }
 
-function bubblesByKey(key) {
-    if (!key) return [];
-    // 直接按 data-key 查，不再「先取全部语音控件再过滤」：这句在合成、播放、补状态里被调得很频繁。
-    return [...document.querySelectorAll(`#chat ${VOICE_NODE}[data-key="${cssEscape(key)}"]`)];
-}
-
-function effectOfKey(key) {
-    return bubblesByKey(key)[0]?.dataset.effect || '';
-}
-
-// 库里的音频没了：气泡退回未生成。正排着合成时不要调，那样会在「排队中 / 生成中」之间闪一下。
-function markWaiting(key) {
-    bubblesByKey(key).forEach((node) => {
-        node.dataset.status = 'waiting';
-        node.removeAttribute('data-audio-url');
-        node.classList.remove('loading', 'playing', 'paused', 'played', 'error');
-    });
-}
 
 // ---------- 迷你播放条：当前句字幕 + 逐句进度 ----------
 // playList 是「这次朗读的句子顺序」，每条是 { key, node }：node 是这一句对应的那个气泡。
@@ -698,26 +652,6 @@ function markPlayed(track) {
     trackNodes(track).forEach((node) => node.classList.add('played'));
 }
 
-function markReady(key, url) {
-    bubblesByKey(key).forEach((node) => {
-        node.dataset.status = 'ready';
-        // 播放地址只留在 runtime.memory 里，节点上不存——旧版本渲染的节点上可能还挂着，顺手清掉。
-        delete node.dataset.audioUrl;
-        node.classList.remove('loading', 'error');
-        node.classList.toggle('played', playedKeys.has(key));
-        delete node.dataset.fresh;
-    });
-    runtime.engine.prime(key, url);
-    notifyQueueChange();
-}
-
-function markQueued(key) {
-    bubblesByKey(key).forEach((node) => {
-        node.dataset.status = 'queued';
-        node.classList.add('loading');
-        node.classList.remove('error');
-    });
-}
 
 function enqueue(btn, { autoplay = false } = {}) {
     if (!btn || (btn.dataset.status !== 'waiting' && btn.dataset.status !== 'error')) return;
