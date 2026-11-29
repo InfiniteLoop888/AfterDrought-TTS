@@ -17,6 +17,8 @@ export const runtime = {
     cachedKeys: new Set(),
     // 内存里的 blob URL。淘汰只丢这一份，IndexedDB 里还留着。
     memory: new Map(),
+    // 本次朗读的取消阀。停止播放要整体换一个新的，所以放对象上而不是 let。
+    speechAbort: new AbortController(),
     // 正在合成的键：气泡据此显示「排队中」。
     pending: new Set(),
     // 合成队列、自动朗读队列、已播过的键：缓存淘汰要避开它们，播放要推进它们。
