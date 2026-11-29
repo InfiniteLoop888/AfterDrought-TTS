@@ -59,7 +59,6 @@ let readingMes = null;
 let draining = false;
 let scanTimer = 0;
 let pumping = false;
-let playNewReply = false;
 let streaming = false;
 let refreshing = false;
 let queueWaiters = [];
@@ -922,11 +921,19 @@ function dropCachedAudio(key) {
 }
 
 // 刷新后 memory 是空的，先只把「哪些 key 本机有缓存」读出来，用来画声波。
+// 这一步没读完就排队合成就糟了：本机已经有音频的句子会被当成「没生成过」重新请求。
+let cacheReady = false;
 async function loadCachedKeys() {
-    const keys = await audioStore.keys();
-    cachedKeys.clear();
-    keys.forEach((key) => cachedKeys.add(String(key)));
-    paintCachedStatus();
+    try {
+        const keys = await audioStore.keys();
+        cachedKeys.clear();
+        keys.forEach((key) => cachedKeys.add(String(key)));
+    } catch {
+        /* 缓存读不出来就当全是没生成的，照旧重扫 */
+    } finally {
+        cacheReady = true;
+        paintCachedStatus();
+    }
 }
 
 function isCached(key) {
@@ -1265,6 +1272,8 @@ function ensureFormatterHooks() {
         if (ensureFormatterHooks()) {
             logSelfCheck();
             refreshRenderedMessages({ drawPlain: true });
+            // 钩子装得晚，首屏那次排队多半扑了空，这里按最后一楼补一次。
+            queueLastPending();
         }
     }, 500);
     return false;
@@ -2175,6 +2184,25 @@ function scheduleLast(autoplay) {
     pump();
 }
 
+// 刷新页面 / 切聊天进楼之后要排的只有「最后一楼」：历史楼层里没生成过的句子读者没
+// 打开就不该替他花网关，而最后一楼正是接下来要读的那一条，提前合成好，点一下就有声。
+// 这里只入队不播放（autoplay=false），要不要出声由读者点，或者自动朗读设置决定。
+// 酒馆把楼层渲染出来是异步的，首屏拿不到 .mes_text 就短间隔重试，最多约 5 秒。
+let pendingLastTimer = 0;
+const PENDING_LAST_RETRIES = 8;
+function queueLastPending(attempt = 0) {
+    clearTimeout(pendingLastTimer);
+    if (!enabled() || generating()) return;
+    const last = lastMesText();
+    // 缓存清单没读完之前别下结论：那一楼可能本来就有音频，排上去等于白合成一遍。
+    if (!cacheReady || !last || !last.querySelector(VOICE_NODE)) {
+        if (attempt >= PENDING_LAST_RETRIES) return;
+        pendingLastTimer = setTimeout(() => queueLastPending(attempt + 1), 600);
+        return;
+    }
+    scheduleLast(false);
+}
+
 // 楼层里有没有语音标签。标准形状只认 <tts>；换了自定义模板就按模板里第一段固定文字找，
 // 不再要求那段必须长成 HTML 标签——`【{角色}, {情绪}】…` 这种模板以前一律判成「没有标记」，
 // 于是整楼既不渲染也不入队。
@@ -2439,24 +2467,19 @@ function scan() {
     // 只有「正文有标签、楼里却没有控件」时才动手。
     if (formatterHooked) {
         repairMissingBubbles();
-        if (!generating()) playNewReply = false;
         return;
     }
-    let changed = false;
     const ctx = chatContext();
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : null;
     // 老酒馆没有格式化钩子：同样只做文本节点级的就地补画，绝不重写整楼。
     document.querySelectorAll('#chat .mes_text').forEach((node) => {
         if (!node.isConnected || node.closest(VOICE_NODE) || node.querySelector?.('#curEditTextarea')) return;
         const mesid = Number(node.closest('.mes')?.getAttribute('mesid'));
-        if (patchMesText(node, mesid, chat).patched) changed = true;
+        patchMesText(node, mesid, chat);
     });
-    // 只有「刚生成完的这一楼」才顺手把语音排上。启动加载历史、切聊天、删楼、流式
-    // 输出中途引起的补画一律不派发合成请求：读者没点、也没有新回复，就不该替他去调
-    // 网关——否则一刷新就把历史里还没生成过的句子全扫一遍，白白排队占网关。
-    // 生成结束时真正的派发在 GENERATION_ENDED 里显式调用，不依赖这里。
-    if (changed && playNewReply) setTimeout(() => scheduleLast(true), 100);
-    if (!generating()) playNewReply = false;
+    // scan 只负责把控件补进 DOM，绝不派发合成：它被任何 DOM 变动触发（切聊天、删楼、
+    // 开关面板），在这里发请求就会把历史楼层一起扫一遍。刷新/切聊天后要排的只有
+    // 最后一楼，由 queueLastPending() 单独做；生成结束由 GENERATION_ENDED 显式排。
 }
 
 function rerollBubble(btn) {
@@ -3825,6 +3848,8 @@ function init() {
     logSelfCheck();
     if (formatterHooked) refreshRenderedMessages({ drawPlain: true });
     else scan();
+    // 刷新后历史楼层只补画不合成，唯独最后一楼里还没生成过的句子要排进队列。
+    queueLastPending();
 
     if (event_types.GENERATION_ENDED) {
         eventSource.on(event_types.GENERATION_ENDED, () => {
@@ -3835,7 +3860,6 @@ function init() {
             if (compatMode()) {
                 if (autoplay || playbackSettings().autoInfer) queueLastMessage(autoplay);
             } else {
-                playNewReply = fullScope() ? false : autoplay;
                 scan();
                 lastMesText()?.querySelectorAll(`${VOICE_NODE}[data-settled="0"]`).forEach((btn) => {
                     btn.dataset.settled = '1';
@@ -3863,6 +3887,8 @@ function init() {
             hookControls.clear();
             applyDialoguePrompt();
             scheduleScan();
+            // 换聊天等于换「最后一楼」：同样只给那一楼补排，历史楼层不动。
+            queueLastPending();
         });
     }
     if (event_types.MESSAGE_DELETED) {
