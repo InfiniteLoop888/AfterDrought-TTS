@@ -287,7 +287,7 @@ function emotionPromptSection() {
 性感娇喘的语气，带着性欲和喘息。
 从迟疑、压低的声音开始，说到"等等"时突然变成惊恐、急促，气息发紧，句尾带一点喘。
 
-NSFW时必须前置"性感娇喘的语气，带着性欲和喘息"或变体
+NSFW时必须前置"性感娇喘的语气，带着性欲和喘息"或差不多的描述
 语气只写进标签，不要写进角色名，也不要在台词里用括号标出来。`;
     }
     return `情绪（只能从下面单选，不许自造、缩写或组合；没有明显起伏用平静，不要硬加戏）：
@@ -810,14 +810,25 @@ function voiceRevision(speaker) {
     return `${voice}\u0003${synthesis}`;
 }
 
+// 流式增量里模型偶尔把词拆成“顶-撞”“喘-息”，定稿时这根连线又被预设正则去掉；
+// 键跟着文本变，同一句就会白合成一次。夹在字词中间的连接符一律当作不存在：
+// 只认两侧都是中日文的场合，免得误伤 well-known、1-2 这类正常写法；破折号“——”是拖音，不动。
+const GLUE_MARKS = /([\u3400-\u9fff\u3040-\u30ff])[ \t]*[-‐‑－\u00ad\u200b-\u200d\ufeff]+[ \t]*(?=[\u3400-\u9fff\u3040-\u30ff])/g;
+
+function glueWords(text) {
+    return String(text ?? '').replace(GLUE_MARKS, (match, prev) => prev);
+}
+
 function bubbleKey(speaker, emotion, text) {
     const who = canonicalSpeaker(speaker);
-    return `${who}\n${emotion}\n${text}\n${voiceRevision(who)}`;
+    return `${who}\n${emotion}\n${glueWords(text)}\n${voiceRevision(who)}`;
 }
 
 function voiceAttrs(speaker, emotion, text, settled) {
     // 别名先归并到显示名，缓存键和播放条才不会同一个角色出现两份。
     speaker = canonicalSpeaker(speaker);
+    // 连接符既不该进键，也不该进请求：流式中途带、定稿后没有，同一句只该合成一次。
+    text = glueWords(text);
     // 「电话·开心」：标记词只决定播放音效，送给网关的情绪是后面的「开心」。
     const spoken = splitEmotion(emotion);
     const key = bubbleKey(speaker, spoken.emotion, text);
@@ -1508,7 +1519,7 @@ async function fetchAudioOnce(segment, signal) {
 // 拟声标签要和前后文字隔开：中文里贴着写（我说[清嗓子]不要动）容易让网关把方括号
 // 当成普通字符念出来。只改送给网关的这份文本，缓存键、显示和比对都不动。
 function spaceAudioTags(text) {
-    return String(text || '')
+    return glueWords(text)
         .replace(/\s*(\[[^\[\]]{1,20}\])\s*/g, ' $1 ')
         .replace(/[ \t]{2,}/g, ' ')
         .trim();
