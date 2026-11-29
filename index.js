@@ -287,7 +287,7 @@ function emotionPromptSection() {
 性感娇喘的语气，带着性欲和喘息。
 从迟疑、压低的声音开始，说到"等等"时突然变成惊恐、急促，气息发紧，句尾带一点喘。
 
-NSFW时必须前置"性感娇喘的语气，带着性欲和喘息"或差不多的描述
+NSFW时必须前置"性感娇喘的语气，带着性欲"或差不多的描述
 语气只写进标签，不要写进角色名，也不要在台词里用括号标出来。`;
     }
     return `情绪（只能从下面单选，不许自造、缩写或组合；没有明显起伏用平静，不要硬加戏）：
@@ -1516,17 +1516,35 @@ async function fetchAudioOnce(segment, signal) {
     }
 }
 
+// 连字符在流式增量里时有时无，送进网关只会多一个顿点：中日文之间直接连上，
+// 其余场合换成空格，免得 well-known 粘成一个词反而读错。破折号“——”是拖音，不动。
+function stripDashes(text) {
+    return glueWords(text)
+        .replace(/[-‐‑－\u00ad\u200b-\u200d\ufeff]/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
+// 语气里的连线是断句（“气息发紧-句尾带喘”），换成空格当停顿，别把两句粘成一句。
+function spaceDashes(text) {
+    return String(text ?? '')
+        .replace(/[-‐‑－\u00ad\u200b-\u200d\ufeff]/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
 // 拟声标签要和前后文字隔开：中文里贴着写（我说[清嗓子]不要动）容易让网关把方括号
 // 当成普通字符念出来。只改送给网关的这份文本，缓存键、显示和比对都不动。
 function spaceAudioTags(text) {
-    return glueWords(text)
+    return stripDashes(text)
         .replace(/\s*(\[[^\[\]]{1,20}\])\s*/g, ' $1 ')
         .replace(/[ \t]{2,}/g, ' ')
         .trim();
 }
 
 async function requestAudio(segment, requestId, signal) {
-    const preset = segment.emotion && segment.emotion !== 'default' ? segment.emotion : null;
+    // 语气提示也是中文写的，里面的连字符一起清掉；语气里的连线是断句，换成停顿而不是粘连。
+    const preset = segment.emotion && segment.emotion !== 'default' ? spaceDashes(segment.emotion) : null;
     const body = {
         request_id: requestId,
         session_id: sessionId(),
