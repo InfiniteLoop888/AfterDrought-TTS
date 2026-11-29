@@ -28,6 +28,7 @@ const EMOTION_GROUPS = [
     { label: '低落', names: ['失落', '难过', '悲伤', '伤心', '低落', '沮丧', '绝望', '心碎', '强忍悲伤', '悲伤地微笑', '哽咽', '哭泣', '痛哭', '苦笑', '自嘲'] },
     { label: '不安', names: ['紧张', '不安', '担忧', '害怕', '恐惧', '惊恐', '慌张', '焦虑', '忐忑', '惊讶', '震惊', '意外', '疑惑', '困惑', '难以置信', '恍然大悟', '尴尬'] },
     { label: '亲近', names: ['害羞', '羞涩', '脸红', '不好意思', '羞恼', '撒娇', '委屈撒娇', '依恋', '宠溺', '暧昧', '温存', '深情', '吃醋', '占有欲', '眷恋', '傲娇', '温柔地责备', '耳语'] },
+    { label: 'NSFW', names: ['娇喘', '喘息', '呻吟', '私密耳语', '沉醉', '诱惑', '娇软', '情欲', '压抑', '高潮边缘', '事后', '媚态', '渴望', '轻哼'] },
 ];
 const FALLBACK_EMOTIONS = EMOTION_GROUPS.flatMap((group) => group.names);
 let emotionNames = FALLBACK_EMOTIONS.slice();
@@ -41,6 +42,10 @@ const LONG_PRESS_MS = 550;
 
 const REQUEST_TIMEOUT_MS = 120000;
 const memory = new Map();
+// 本机缓存里有哪些 key。刷新页面后 memory 是空的，靠这份名单先画出声波，
+// 真正播放时再从 IndexedDB 取回 blob（见 ensureCachedUrl）。
+const cachedKeys = new Set();
+const restoring = new Map();
 const pending = new Set();
 const inflightRequests = new Map();
 const genQueue = [];
@@ -124,7 +129,7 @@ function autoPlay() {
 function defaultSettings() {
     return {
         version: 2,
-        prompt: { enabled: true, depth: 1, role: 'system', content: '', builtin: true, format: DEFAULT_VOICE_FORMAT },
+        prompt: { enabled: true, depth: 1, role: 'system', content: '', builtin: true, format: DEFAULT_VOICE_FORMAT, emotionText: false },
         playback: { scope: 'dialogue', compat: false, autoInfer: false, progressive: false, bufferSize: 5, volume: 1, rate: 1, follow: true, sfx: true },
         notify: { enabled: true, success: false, warning: true, error: true },
         regexFilters: [
@@ -254,6 +259,45 @@ function emotionTableText() {
     const rest = names.filter((name) => !listed.has(name));
     if (rest.length) lines.push(`其他：${rest.join('、')}`);
     return lines.join('\n');
+}
+
+// 语气描述模式：标签第二段写模型自己组织的一句表演提示，网关查不到就当 instruction，
+// 所以这里不再贴词表，改教它怎么写。关掉时和以前完全一样，只写情绪词。
+function emotionTextMode() {
+    return loadSettings().prompt.emotionText === true;
+}
+
+/** 提示词里「第二段写什么」这一段：情绪词模式给词表，描述模式给写法示例。 */
+function emotionPromptSection() {
+    if (emotionTextMode()) {
+        return `语气（标签第二段写这句该怎么念）：
+写一句可执行的表演提示，告诉 TTS 这句具体怎么念。先想五个维度：情境、意图、情绪与强度、节奏与重音、身体与发声；但每条只挑最影响这句听感的两三个写，不必写全。要写成“处境/目的 + 声音选择”的具体指令，避免只写“开心、难过、温柔”这类两三个字的情绪词。长度通常二十到六十来字；同一角色的连续发言不拆组，若中途情绪变化，在提示里写清“从哪句或哪个词开始，变成什么样”。不要出现 | < >；不要用引号包整句台词，需要点重读词时直接写出该词；不要写角色名；不要在台词里用括号标情绪；拟声标记只放{文本}，不要写进语气。每条按这一句的实际情况写，不要套用同一句。
+
+示例（照意思写，不要照抄）：
+仿佛正躲在隔间里，怕被外面的人听见，声音压得很低，只想快点说完。
+想用自嘲的玩笑盖住紧张，说完立刻岔开话题，不让对方追问。
+压住怒火，用冷淡带刺的反讽说；重读你说的都对和我错了，最后两个问句逐渐尖锐，但不要喊。
+整体偏慢，说到现在这个词时收紧加快，停一拍，最后三个字放轻收住。
+刚跑完步，气息不稳，句尾带一点喘音，但每个字都要听清。
+先温和打趣朋友的逞强，再收起玩笑，轻声邀请对方坐下来讲。
+
+语气只写进标签，不要写进角色名，也不要在台词里用括号标出来。`;
+    }
+    return `情绪（只能从下面单选，不许自造、缩写或组合；没有明显起伏用平静，不要硬加戏）：
+${emotionTableText()}
+平静是克制地保持平稳，日常是普通交流，自然是不刻意。情绪只写进标签，不要写进角色名，也不要在台词里用括号标出来。`;
+}
+
+/** 提示词示例里的第二段：描述模式写表演提示，词表模式写情绪词。 */
+function promptEmotion(word, description) {
+    return emotionTextMode() ? description : word;
+}
+
+/** 语气描述模式不做「电话/心声」标记词剥离，整句原样送给网关。 */
+function splitEmotion(emotion) {
+    const raw = String(emotion ?? '');
+    if (emotionTextMode()) return { effect: '', emotion: raw };
+    return voiceEffect(raw);
 }
 
 const EMOTION_CACHE_KEY = 'tad_emotions_v1';
@@ -429,15 +473,29 @@ function dialoguePrompt() {
     // 三种写错的例子是按默认模板写的，换了模板就不再举例，免得教错。
     const mistakes = format.standard ? `
 先别写这三种：
-① “我其实一直……”<tts>甘雨|难过|……想跟你说。</tts>（半句截断，读者只看得到前半句）
-② “嗯。”“好的。”<tts>甘雨|温柔|嗯。好的。</tts>（两句独立对白并成一组）
-③ 她低下头。<tts>甘雨|害羞|“你回来了。”她低下头。</tts>（旁白混进标签，会被当成台词念）` : '';
+① “我其实一直……”<tts>甘雨|${promptEmotion('难过', '难过、声音发闷，往下沉')}|……想跟你说。</tts>（半句截断，读者只看得到前半句）
+② “嗯。”“好的。”<tts>甘雨|${promptEmotion('温柔', '温柔、声音放轻，语速略慢')}|嗯。好的。</tts>（两句独立对白并成一组）
+③ 她低下头。<tts>甘雨|${promptEmotion('害羞', '害羞、声音放轻，尾音往下掉')}|“你回来了。”她低下头。</tts>（旁白混进标签，会被当成台词念）` : '';
+    // 描述模式下不按情绪拆组，改在语气里写转折，例子里也教一下拟声标记。
+    const textMode = emotionTextMode();
+    const rule1 = textMode
+        ? '1. 完整：译文是读者看到的那句，用引号包住、紧贴标签；文本是念出来的同一句。对白文字两边逐字一致、各写完整，不许把一句话拆成两半（前半句放译文、后半句只放标签）。{文本}里可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记，这些标记只放在文本中，不写进译文，也不改变译文与文本对白文字的一致。'
+        : '1. 完整：译文是读者看到的那句，用引号包住、紧贴标签；文本是念出来的同一句。两边逐字一致、各写完整，不许把一句话拆成两半（前半句放译文、后半句只放标签）。';
+    const rule2 = textMode
+        ? '2. 独立：一组只对应一个人、一段连续发言。换人、中间插旁白就另起一组；描述模式下，同一段连续发言里的情绪变化不拆组，在语气提示里写清从哪里开始、怎么变。一两个字的短答（“嗯。”）、感叹、喊叫、被打断的半句都要有标签；两句独立对白不能并成一组，也不要在标签外重复这句台词。'
+        : '2. 独立：一组只对应一个人、一个情绪、一段连续发言。换人、中间插旁白、情绪变了就另起一组；一两个字的短答（“嗯。”）、感叹、喊叫、被打断的半句都要有标签；两句独立对白不能并成一组，也不要在标签外重复这句台词。';
+    const longLine = textMode
+        ? '长台词不用拆组，保持同一人的连续发言完整；描述模式下可在语气提示里写清楚情绪从哪里开始变化、变成什么样。不要为了格式把一句独白切成碎句，也不要拆成多组。'
+        : '长台词按呼吸停顿和情绪转折拆组（一口气念不完才拆），一组大致不超过六十来字；不要为了凑字数把一句独白切成碎句，情绪中途真的变了才另起一组。';
+    const breathExample = textMode
+        ? `\n她低头笑了一下。${say('甘雨', '温柔、声音放轻，先轻轻笑一声再开口，尾音柔和收住', '[轻笑]你回来了。', '你回来了。')}\n`
+        : '';
     return `[对白语音标记]
 每句说出口的对白都写成这一整组：正文里的引号 + 紧跟的标签。
 ${format.source}
 
-1. 完整：译文是读者看到的那句，用引号包住、紧贴标签；文本是念出来的同一句。两边逐字一致、各写完整，不许把一句话拆成两半（前半句放译文、后半句只放标签）。
-2. 独立：一组只对应一个人、一个情绪、一段连续发言。换人、中间插旁白、情绪变了就另起一组；一两个字的短答（“嗯。”）、感叹、喊叫、被打断的半句都要有标签；两句独立对白不能并成一组，也不要在标签外重复这句台词。
+${rule1}
+${rule2}
 3. 隔离：动作、神态、环境、心理活动都是旁白，留在正文，不进引号也不进标签。标签里不要出现 | < > 。
 
 不要为了凑格式改剧情、改台词或改人物说话方式。
@@ -448,18 +506,16 @@ ${characterRosterText()}
 表里没有的写全名，不要只写姓、职位或称号；无名路人用剧情里的通用称呼（路人、店员、广播声），全篇一致，不要临时起名。
 角色名不能省略，也不能写成 {角色} 之类的占位符。
 
-情绪（只能从下面单选，不许自造、缩写或组合；没有明显起伏用平静，不要硬加戏）：
-${emotionTableText()}
-平静是克制地保持平稳，日常是普通交流，自然是不刻意。情绪只写进标签，不要写进角色名，也不要在台词里用括号标出来。
+${emotionPromptSection()}
 
-长台词按呼吸停顿和情绪转折拆组（一口气念不完才拆），一组大致不超过六十来字；不要为了凑字数把一句独白切成碎句，情绪中途真的变了才另起一组。
+${longLine}
 
 示例（旁白留在正文，每句对白各自一组）：
-她把目光挪开，手指绞着衣袖。${say('甘雨', '害羞', '你、你怎么突然说这种话……')}她停顿了一下，恢复平日的语气。${say('甘雨', '平静', '今天的工作终于结束了。')}甘雨轻轻点头，声音放柔了些。${say('甘雨', '温柔', '嗯，那我们走吧。')}
+她把目光挪开，手指绞着衣袖。${say('甘雨', promptEmotion('害羞', '害羞、声音放轻，尾音往下掉，像在藏着什么'), '你、你怎么突然说这种话……')}她停顿了一下，恢复平日的语气。${say('甘雨', promptEmotion('平静', '平稳、克制，像结束一天工作后的放松'), '今天的工作终于结束了。')}甘雨轻轻点头，声音放柔了些。${say('甘雨', promptEmotion('温柔', '温柔、声音放柔，语速略慢，带一点安抚的意味'), '嗯，那我们走吧。')}
 
 同一段里夹旁白也照这个写：
-${say('胡桃', '惊喜', '专程来找我的？')}胡桃一把推开两扇门板，双马尾晃了晃。${say('胡桃', '调皮', '快请进快请进！')}
-${mistakes}
+${say('胡桃', promptEmotion('惊喜', '惊喜、起音上扬，语速略快，带一点没料到的雀跃'), '专程来找我的？')}胡桃一把推开两扇门板，双马尾晃了晃。${say('胡桃', promptEmotion('调皮', '调皮、轻快，带一点恶作剧的笑意'), '快请进快请进！')}
+${breathExample}${mistakes}
 
 正文里不要解释格式，不要用代码块包台词，不要输出核对过程。预设、角色卡、状态栏、选项、思考过程、变量更新照常完整输出，不要因为加标签而省略或改写。`.trim();
 }
@@ -468,11 +524,21 @@ ${mistakes}
 // 显示文本取自标签前面紧贴的那句话，所以正文一个字都不用改，也不会重复。
 function freeDialoguePrompt(format) {
     const say = (role, emotion, text) => formatExample(format.source, { 角色: role, 情绪: emotion, 文本: text });
+    const textMode = emotionTextMode();
+    const tagNote = textMode
+        ? `标签里依次写角色、语气、文本：角色用显示名，语气写这句该怎么念，文本是真正要念的那句，可以插入[轻笑]、[呼气]、[叹气]、[喘息]等拟声标记（只写进文本，不写进正文那句）。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词和拟声标记，不要换成另一句话。一句一个标签：换人、中间插旁白就另起一个；同一段连续发言里的情绪变化不拆开，写进语气提示里。标签里不要出现 | < > 。`
+        : '标签里依次写角色、情绪、文本：角色用显示名，情绪从下表单选，文本是真正要念的那句。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词，不要换成另一句话。一句一个标签：换人、中间插旁白、情绪变了就另起一个；一两个字的短答、感叹、喊叫、被打断的半句都要配。标签里不要出现 | < > 。';
+    const longLine = textMode
+        ? '长台词不用拆组，保持同一人的连续发言完整，每句后面各配一个标签；情绪从哪里开始变化、变成什么样，写进语气提示里。'
+        : '长台词按呼吸停顿和情绪转折拆，一组大致不超过六十来字，每句后面各配一个标签。';
+    const breathExample = textMode
+        ? `\n她低头笑了一下。\n“你回来了。”${say('甘雨', '温柔、声音放轻，先轻轻笑一声再开口，尾音柔和收住', '[轻笑]你回来了。')}`
+        : '';
     return `[对白语音标记]
 对白照常写在正文里（用 “” 或「」包住），引号后紧跟一个语音标签；旁白、动作保持原样：
 ${format.source}
 
-标签里依次写角色、情绪、文本：角色用显示名，情绪从下表单选，文本是真正要念的那句。读者看的是正文那句，听的是标签里的文本，两边可以是同一句，也可以只差语气词，不要换成另一句话。一句一个标签：换人、中间插旁白、情绪变了就另起一个；一两个字的短答、感叹、喊叫、被打断的半句都要配。标签里不要出现 | < > 。
+${tagNote}
 
 角色（标签里写谁）：
 ${characterRosterText()}
@@ -480,17 +546,16 @@ ${characterRosterText()}
 表里没有的写全名，不要只写姓、职位或称号；无名路人用剧情里的通用称呼（路人、店员、广播声），全篇一致，不要临时起名。
 角色名不能省略，也不能写成 {角色} 之类的占位符。
 
-情绪（只能从下面单选，不许自造、缩写或组合；没有明显起伏用平静）：
-${emotionTableText()}
-情绪只写进标签，不要写进角色名，也不要在台词里用括号标出来。
+${emotionPromptSection()}
 
-长台词按呼吸停顿和情绪转折拆，一组大致不超过六十来字，每句后面各配一个标签。
+${longLine}
 
 示例：
 她停顿了一下，恢复了平日的语气。
-“今天的工作终于结束了。”${say('甘雨', '平静', '今天的工作终于结束了。')}
+“今天的工作终于结束了。”${say('甘雨', promptEmotion('平静', '平稳、克制，像结束一天工作后的放松'), '今天的工作终于结束了。')}
 甘雨轻轻点头，声音也放柔了些。
-“嗯，那我们走吧。”${say('甘雨', '温柔', '嗯，那我们走吧。')}
+“嗯，那我们走吧。”${say('甘雨', promptEmotion('温柔', '温柔、声音放柔，语速略慢，带一点安抚的意味'), '嗯，那我们走吧。')}
+${breathExample}
 
 正文里不要解释格式，不要用代码块包台词，不要输出核对过程。预设、角色卡、状态栏、选项、思考过程、变量更新照常完整输出，不要因为加标签而省略或改写。`.trim();
 }
@@ -698,10 +763,12 @@ function voiceAttrs(speaker, emotion, text, settled) {
     // 别名先归并到显示名，缓存键和播放条才不会同一个角色出现两份。
     speaker = canonicalSpeaker(speaker);
     // 「电话·开心」：标记词只决定播放音效，送给网关的情绪是后面的「开心」。
-    const spoken = voiceEffect(emotion);
+    const spoken = splitEmotion(emotion);
     const key = bubbleKey(speaker, spoken.emotion, text);
     const cached = memory.get(key) || '';
-    const status = cached ? 'ready' : (pending.has(key) ? 'queued' : 'waiting');
+    // 只要本机缓存里有这条就算就绪：刷新后立刻显示声波，点一下就能播。
+    const known = isCached(key);
+    const status = known ? 'ready' : (pending.has(key) ? 'queued' : 'waiting');
     const url = cached ? ` data-audio-url="${escapeHtmlAttr(cached)}"` : '';
     const settledAttr = settled ? '' : ' data-settled="0"';
     const effectAttr = spoken.effect ? ` data-effect="${spoken.effect}"` : '';
@@ -719,7 +786,7 @@ function buildBubbleHtml(speaker, emotion, text, settled = true, inner = false) 
     const seconds = Math.max(2, Math.ceil(text.length * 0.25));
     // 气泡只显示声波和大致时长，长句不好分辨，用 title 补上说话人和台词开头。
     const excerpt = text.length > 40 ? `${text.slice(0, 40)}…` : text;
-    const spoken = voiceEffect(emotion);
+    const spoken = splitEmotion(emotion);
     const effectName = spoken.effect === 'phone' ? '电话' : (spoken.effect === 'inner' ? '心声' : '');
     const shown = spoken.emotion && spoken.emotion !== 'default' ? ` · ${spoken.emotion}` : '';
     const tip = `${speaker}${shown}${effectName ? `（${effectName}）` : ''}：${excerpt}`;
@@ -739,8 +806,15 @@ function presentDialogue(text, inner = false) {
 }
 
 // 情绪字段里写着心声就算心声：这类台词在正文里不带引号，斜体显示。
+// 语气描述模式里第二段是一整句提示，说到「内心」「独白」只是描述，不是标记。
 function innerVoice(emotion) {
+    if (emotionTextMode()) return false;
     return /心声|内心|独白|inner/i.test(emotion || '');
+}
+
+function lineIsInner(line) {
+    if (emotionTextMode()) return false;
+    return line.inner === true || innerVoice(line.emotion);
 }
 
 // 扩展关掉时正文不再改写，把「译文<tts>角色|情绪|文本</tts>」收成读者该看的样子。
@@ -759,7 +833,7 @@ function humanizeTtsTags(html) {
 
 function buildLineHtml(speaker, emotion, text, settled = true, options = {}) {
     const state = voiceAttrs(speaker, emotion, text, settled);
-    const spoken = voiceEffect(emotion);
+    const spoken = splitEmotion(emotion);
     const effectName = spoken.effect === 'phone' ? '电话' : (spoken.effect === 'inner' ? '心声' : '');
     const title = `${speaker}${spoken.emotion && spoken.emotion !== 'default' ? ` · ${spoken.emotion}` : ''}${effectName ? `（${effectName}）` : ''}`;
     const display = options.display ?? presentDialogue(text, options.inner);
@@ -815,9 +889,63 @@ function dropCachedAudio(key) {
     const url = memory.get(key);
     if (url) URL.revokeObjectURL(url);
     memory.delete(key);
+    cachedKeys.delete(key);
     audioStore.delete(key);
     voiceEngine.dropBlob(key);
     forgetVoice(key);
+}
+
+// 刷新后 memory 是空的，先只把「哪些 key 本机有缓存」读出来，用来画声波。
+async function loadCachedKeys() {
+    const keys = await audioStore.keys();
+    cachedKeys.clear();
+    keys.forEach((key) => cachedKeys.add(String(key)));
+    paintCachedStatus();
+}
+
+function isCached(key) {
+    return !!key && (memory.has(key) || cachedKeys.has(key));
+}
+
+// 刷新后第一次点：把 blob 从 IndexedDB 取回来，换成能播的 blob URL。
+async function ensureCachedUrl(key) {
+    if (!key) return '';
+    const url = memory.get(key);
+    if (url) return url;
+    if (restoring.has(key)) return restoring.get(key);
+    const task = audioStore.get(key).then((record) => {
+        if (!record?.blob) {
+            // 名单里有、库里没了（被淘汰或手动清过）：退回未生成，再点一次就走正常生成。
+            cachedKeys.delete(key);
+            bubblesByKey(key).forEach((node) => {
+                node.dataset.status = 'waiting';
+                node.removeAttribute('data-audio-url');
+                node.classList.remove('loading', 'playing', 'paused', 'played', 'error');
+            });
+            notifyQueueChange();
+            return '';
+        }
+        const next = URL.createObjectURL(record.blob);
+        memory.set(key, next);
+        voiceEngine.setBlob(key, record.blob);
+        markReady(key, next);
+        return next;
+    }).catch(() => '').finally(() => restoring.delete(key));
+    restoring.set(key, task);
+    return task;
+}
+
+// 名单到手或角色表刚刷新过：把还停在 waiting 的气泡按缓存补成 ready。
+function paintCachedStatus() {
+    let touched = false;
+    document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
+        const key = node.dataset.key;
+        if (!key || node.dataset.status !== 'waiting' || !cachedKeys.has(key)) return;
+        node.dataset.status = 'ready';
+        node.classList.toggle('played', playedKeys.has(key));
+        touched = true;
+    });
+    if (touched) notifyQueueChange();
 }
 
 function refreshVoiceKeys() {
@@ -834,6 +962,7 @@ function refreshVoiceKeys() {
         node.removeAttribute('data-audio-url');
         node.classList.remove('loading', 'playing', 'error', 'paused', 'played');
     });
+    paintCachedStatus();
 }
 
 function releaseVoiceNode(node) {
@@ -922,7 +1051,7 @@ function reviveKeptVoices() {
         if (lines.length !== kept.length) return;
         kept.forEach((stale, index) => {
             const line = lines[index];
-            const inner = line.inner === true || innerVoice(line.emotion);
+            const inner = lineIsInner(line);
             const display = stale.textContent ?? '';
             const speaker = canonicalSpeaker(line.speaker);
             if (mode === 'line') {
@@ -969,7 +1098,7 @@ function markSpeech(source, streaming = false) {
     for (const line of lines) {
         marked += source.slice(at, line.start);
         controls.push(lineVoiceHtml(line));
-        const inner = line.inner === true || innerVoice(line.emotion);
+        const inner = lineIsInner(line);
         // 自由格式且正文里没有可取的显示句时不重复写一遍，只挂控件。
         const display = line.tagOnly ? '' : presentDialogue(line.translation || line.text, inner);
         marked += markLine(controls.length - 1, escapeHtmlAttr(display));
@@ -995,7 +1124,7 @@ function reportDialogueProblems(problems) {
 
 function lineVoiceHtml(line) {
     const speaker = canonicalSpeaker(line.speaker);
-    const inner = line.inner === true || innerVoice(line.emotion);
+    const inner = lineIsInner(line);
     const shown = line.tagOnly ? '' : (line.translation || line.text);
     // 角色表里查不到这个人时，以前整句退成纯文本——读者只会看到「没有气泡也没有请求」。
     // 现在照挂气泡，点下去让网关自己报错，同时提示一次是哪个名字对不上。
@@ -1134,6 +1263,7 @@ async function pruneAudioStore(force = false) {
         if (!item?.key || memory.has(item.key)) continue;
         total -= item?.blob?.size || 0;
         removed += 1;
+        cachedKeys.delete(item.key);
         await audioStore.delete(item.key);
     }
     if (removed) refreshCacheCount();
@@ -1374,6 +1504,7 @@ async function storeAudio(segment, blob) {
     if (previous && previous !== url) URL.revokeObjectURL(previous);
     memory.set(segment.key, url);
     voiceEngine.setBlob(segment.key, blob);
+    cachedKeys.add(segment.key);
     audioStore.put({
         key: segment.key,
         blob,
@@ -1716,7 +1847,9 @@ function revealNode(node) {
 
 async function playBubble(btn) {
     const key = btn?.dataset.key;
-    const url = btn?.dataset.audioUrl || memory.get(key);
+    let url = btn?.dataset.audioUrl || memory.get(key);
+    // 刷新后内存里没有 blob URL：本机缓存里有的先取回来，第一次点就直接播。
+    if (!url) url = await ensureCachedUrl(key);
     if (!url) return;
     // 点正在播的这句 → 暂停；点暂停的这句 → 接着播，不再从头开始。
     if (voiceEngine.currentKey === key && !voiceEngine.paused) {
@@ -2003,6 +2136,13 @@ function scheduleLast(autoplay) {
     if (!last) return;
     last.querySelectorAll(VOICE_NODE).forEach((btn) => {
         if (btn.dataset.settled === '0') return;
+        // 刷新后「本机有缓存」的气泡状态是 ready 但没有 URL，自动朗读要主动取回来排在后面。
+        if (btn.dataset.status === 'ready' && !btn.dataset.audioUrl) {
+            if (!autoplay) return;
+            btn.dataset.autoplay = '1';
+            enqueueSegment(segmentFromButton(btn, true));
+            return;
+        }
         if (autoplay && btn.dataset.status !== 'ready' && btn.dataset.status !== 'error') btn.dataset.autoplay = '1';
         if (btn.dataset.status === 'waiting') enqueue(btn, { autoplay });
     });
@@ -2166,8 +2306,12 @@ function rangeOf(spans, start, length) {
     return range;
 }
 
+// 译文和标记之间可能夹着的收尾符号：模板 `“{译文}”<tts>…` 里那对引号就落在这里。
+const WIDEN_GAP = /^[\s”」』"’）)】\]]*$/;
+
 // 钩子正常工作时，控件会连前面那句译文一起替掉（line.start 圈到了引号句）。
 // 补画要还原同样的结果：把紧邻标记前面的那句译文一起圈进来，不然正文会多一句重复的译文。
+// 以前这里只认空白，于是标准格式永远判不出紧邻，补画出来的楼层每句都重复一遍译文。
 function widenToTranslation(full, index, length, translation) {
     let start = index;
     let end = index + length;
@@ -2175,8 +2319,8 @@ function widenToTranslation(full, index, length, translation) {
     if (!quoted) return { start, end };
     const head = full.slice(0, index);
     const at = head.lastIndexOf(quoted);
-    // 中间只剩空白才算「紧邻」；隔着别的内容就不敢吞，宁可留着重复也不删错东西。
-    if (at < 0 || head.slice(at + quoted.length).trim()) return { start, end };
+    // 中间只剩空白/收尾引号才算「紧邻」；隔着别的内容就不敢吞，宁可留着重复也不删错东西。
+    if (at < 0 || !WIDEN_GAP.test(head.slice(at + quoted.length))) return { start, end };
     start = at;
     // 译文外面那对引号一起收掉，否则会剩下孤零零的「“」。
     while (start > 0 && '「“『"'.includes(full[start - 1])) start -= 1;
@@ -2193,7 +2337,7 @@ function patchLineNode(root, line) {
     const { start, end } = widenToTranslation(full, match.index, match[0].length, line.translation);
     const range = rangeOf(spans, start, end - start);
     if (!range) return false;
-    const inner = line.inner === true || innerVoice(line.emotion);
+    const inner = lineIsInner(line);
     const shown = line.tagOnly ? '' : (line.translation || line.text);
     // 关掉总开关时只收成译文（kept），再开启时 reviveKeptVoices 能把这份认回来。
     const html = enabled()
@@ -2213,7 +2357,10 @@ function patchMesText(text, id, chat) {
         if (text.dataset.tadRender !== 'hook') text.dataset.tadRender = 'hook';
         return result;
     }
-    if (text.dataset.tadRender === 'patch') return result;
+    // 酒馆流式输出时会反复重写同一个 .mes_text 的 innerHTML（元素本身不换），dataset 却留了下来：
+    // 只认 dataset 的话，生成完那一次重写就永远补不回来，要刷新页面才看得到气泡。
+    // 所以按「上次画完时的文字长度」核对：长度变了说明正文被重写过，得重新补。
+    if (text.dataset.tadRender === 'patch' && Number(text.dataset.tadLen) === text.textContent.length) return result;
     const entry = Number.isInteger(id) ? chat?.[id] : null;
     const raw = rawOf(entry);
     if (!looksLikeVoice(raw)) return result;
@@ -2223,7 +2370,10 @@ function patchMesText(text, id, chat) {
         if (patchLineNode(text, line)) result.patched += 1;
         else result.missed += 1;
     }
-    if (result.patched) text.dataset.tadRender = 'patch';
+    if (result.patched) {
+        text.dataset.tadRender = 'patch';
+        text.dataset.tadLen = String(text.textContent.length);
+    }
     return result;
 }
 
@@ -2343,7 +2493,7 @@ async function sniffAudioExt(blob) {
 }
 
 async function downloadBubble(btn) {
-    const url = btn?.dataset.audioUrl;
+    const url = btn?.dataset.audioUrl || await ensureCachedUrl(btn?.dataset.key);
     if (!url) return;
     const speaker = btn.dataset.voiceName || 'voice';
     let blob = null;
@@ -2475,11 +2625,7 @@ function bindBubbleMenu() {
         event.stopPropagation();
         if (!enabled()) return;
         if (btn.dataset.status === 'ready') {
-            if (!btn.dataset.audioUrl) {
-                btn.dataset.status = 'error';
-                btn.classList.remove('playing');
-                return;
-            }
+            // 状态是「本机有缓存」而不是「URL 已在手」时，playBubble 自己会去取。
             playBubble(btn);
             return;
         }
@@ -2544,6 +2690,7 @@ function paintControls() {
     setValue('auto', autoPlay());
     setValue('render', renderMode());
     setValue('prompt-enabled', settings.prompt.enabled !== false);
+    setValue('prompt-emotion-text', settings.prompt.emotionText === true);
     setValue('prompt-depth', settings.prompt.depth ?? 1);
     setValue('prompt-role', settings.prompt.role || 'system');
     setValue('prompt-format', settings.prompt.format || DEFAULT_VOICE_FORMAT);
@@ -2860,8 +3007,9 @@ async function importCache() {
             || liveNodes.find((item) => item.dataset.text === text);
         const finalSpeaker = node?.dataset.voiceName || speaker;
         const finalEmotion = node?.dataset.voiceEmotion || emotion;
+        const key = node?.dataset.key || bubbleKey(finalSpeaker, finalEmotion, text);
         await audioStore.put({
-            key: node?.dataset.key || bubbleKey(finalSpeaker, finalEmotion, text),
+            key,
             blob: file,
             speaker: finalSpeaker,
             emotion: finalEmotion,
@@ -2869,8 +3017,10 @@ async function importCache() {
             text,
             timestamp: Date.now(),
         });
+        cachedKeys.add(key);
         imported += 1;
     }
+    paintCachedStatus();
     await refreshCacheCount();
     cacheNote(imported ? `已导入 ${imported} 条语音` : '目录里没有可导入的语音', imported ? 'success' : 'warning');
     } catch (error) {
@@ -2884,6 +3034,7 @@ async function clearAudioCache() {
     await audioStore.clear();
     for (const url of memory.values()) URL.revokeObjectURL(url);
     memory.clear();
+    cachedKeys.clear();
     playedKeys.clear();
     // 内存里的 blob URL 已经失效，气泡要退回「未生成」状态，否则点开是坏链接。
     document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
@@ -3194,7 +3345,14 @@ function promptModule() {
     const box = moduleBox('提示词管理', 'prompt');
     const switches = document.createElement('div');
     switches.className = 'tad-switches';
-    switches.append(switchRow('启用提示词', 'prompt-enabled'));
+    switches.append(
+        switchRow('启用提示词', 'prompt-enabled'),
+        switchRow('让模型写语气描述（不用情绪词）', 'prompt-emotion-text'),
+    );
+    // 两种写法解析出来都落在标签第二段，区别只在提示词教模型写什么。
+    const emotionHint = document.createElement('div');
+    emotionHint.className = 'tad-hint';
+    emotionHint.textContent = '开启后标签第二段由模型自己写一句表演提示，例如「温和、稳定、令人安心的语气，像在慢慢安慰对方」；关掉就是从情绪词表里挑一个词。';
     const depthLabel = document.createElement('label');
     depthLabel.className = 'tad-field';
     depthLabel.append(document.createTextNode('注入深度'));
@@ -3228,7 +3386,12 @@ function promptModule() {
     reset.className = 'tad-check tad-primary';
     reset.textContent = '恢复默认提示词';
     switches.addEventListener('change', (event) => {
-        if (event.target instanceof HTMLInputElement) commitSettings({ prompt: { enabled: event.target.checked } });
+        if (!(event.target instanceof HTMLInputElement)) return;
+        if (event.target.dataset.tad === 'prompt-emotion-text') {
+            commitSettings({ prompt: { emotionText: event.target.checked } });
+            return;
+        }
+        commitSettings({ prompt: { enabled: event.target.checked } });
     });
     depth.addEventListener('change', () => commitSettings({ prompt: { depth: Math.max(0, Number(depth.value) || 0) } }));
     role.querySelector('select').addEventListener('change', (event) => commitSettings({ prompt: { role: event.target.value } }));
@@ -3248,7 +3411,7 @@ function promptModule() {
         commitSettings({ prompt: builtin ? { builtin: true, content: '' } : { builtin: false, content: content.value } });
     });
     reset.addEventListener('click', () => commitSettings({ prompt: { builtin: true, content: '' } }));
-    box.append(switches, depthLabel, role, formatLabel, formatHint, content, state, reset);
+    box.append(switches, emotionHint, depthLabel, role, formatLabel, formatHint, content, state, reset);
     return box;
 }
 
@@ -3585,6 +3748,7 @@ function init() {
     watchGatewayCharacters();
     restoreFolder();
     refreshCacheCount();
+    loadCachedKeys();
     buildShell();
     mountExtensionSettings();
     if (event_types.APP_READY) {

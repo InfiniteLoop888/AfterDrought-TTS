@@ -289,7 +289,7 @@ function readTtsLine(source, match) {
     if (!speaker) return { problem: '标签里没有写角色名' };
     if (PLACEHOLDER_ROLE.test(speaker)) return { problem: `角色名还是占位符 ${speaker}` };
     if (!spoken) return { problem: '标签里没有写台词' };
-    if (badSpeaker(speaker) || speaker.length > 100 || emotion.length > 100) return { problem: '角色名或情绪不像标记' };
+    if (badSpeaker(speaker) || speaker.length > 100 || emotion.length > 120) return { problem: '角色名或情绪不像标记' };
     const head = source.slice(0, match.index);
     const inner = innerEmotion(emotion);
     const before = quotedBefore(head) || (inner ? innerBefore(head) : null);
@@ -386,7 +386,7 @@ function readFormatLine(source, match, format) {
     if (!speaker) return { problem: '标签里没有写角色名' };
     if (PLACEHOLDER_ROLE.test(speaker)) return { problem: `角色名还是占位符 ${speaker}` };
     if (!spoken) return { problem: '标签里没有写台词' };
-    if (badSpeaker(speaker) || speaker.length > 100 || emotion.length > 100) return { problem: '角色名或情绪不像标记' };
+    if (badSpeaker(speaker) || speaker.length > 100 || emotion.length > 120) return { problem: '角色名或情绪不像标记' };
     const inner = innerEmotion(emotion);
     let translation = values['译文'] || '';
     let start = match.index;

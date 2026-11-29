@@ -67,6 +67,17 @@ export const audioStore = {
             tx.onerror = () => resolve();
         });
     },
+    // 只要键：刷新后靠它判断「这句本机有缓存」，不用把所有 blob 读进内存。
+    async keys() {
+        const db = await this.open();
+        if (!db) return [];
+        return new Promise((resolve) => {
+            const tx = db.transaction('audios', 'readonly');
+            const request = tx.objectStore('audios').getAllKeys();
+            request.onsuccess = () => resolve(request.result || []);
+            request.onerror = () => resolve([]);
+        });
+    },
     async all() {
         const db = await this.open();
         if (!db) return [];
