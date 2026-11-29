@@ -1,7 +1,7 @@
 // 提示词层：情绪表、台词格式的说明书、把提示词注入酒馆。
 // 提示词、解析、渲染三边共用同一条格式模板（见 parse.js 的 compileFormat）。
 
-import { setExtensionPrompt, extension_prompt_types, extension_prompt_roles } from '../../../../script.js';
+import { setExtensionPrompt, extension_prompt_types, extension_prompt_roles } from '../../../../../script.js';
 import { compileFormat, voiceEffect } from './parse.js';
 import { apiBase, apiHeaders, enabled, loadSettings, voiceFormat, emotionTextMode, promptTextLang } from './settings.js';
 import { currentCharacterName } from './chat.js';
