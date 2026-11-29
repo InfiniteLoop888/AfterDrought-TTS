@@ -813,7 +813,9 @@ function voiceRevision(speaker) {
 // 流式增量里模型偶尔把词拆成“顶-撞”“喘-息”，定稿时这根连线又被预设正则去掉；
 // 键跟着文本变，同一句就会白合成一次。夹在字词中间的连接符一律当作不存在：
 // 只认两侧都是中日文的场合，免得误伤 well-known、1-2 这类正常写法；破折号“——”是拖音，不动。
-const GLUE_MARKS = /([\u3400-\u9fff\u3040-\u30ff])[ \t\u3000]*[-‐‑－\u00ad\u200b-\u200d\ufeff]+[ \t\u3000]*(?=[\u3400-\u9fff\u3040-\u30ff])/g;
+const GLUE_GAP = '[ \\t\\u3000\\u200b-\\u200d\\ufeff]*';
+const GLUE_DASH = '[\\-\\u2010\\u2011\\u2012\\u2013\\u2212\\ufe58\\ufe63\\uff0d\\u00ad\\u200b-\\u200d\\ufeff]+';
+const GLUE_MARKS = new RegExp(`([\\u3400-\\u9fff\\u3040-\\u30ff])${GLUE_GAP}${GLUE_DASH}${GLUE_GAP}(?=[\\u3400-\\u9fff\\u3040-\\u30ff])`, 'g');
 
 function glueWords(text) {
     return String(text ?? '').replace(GLUE_MARKS, (match, prev) => prev);
@@ -821,7 +823,9 @@ function glueWords(text) {
 
 function bubbleKey(speaker, emotion, text) {
     const who = canonicalSpeaker(speaker);
-    return `${who}\n${emotion}\n${glueWords(text)}\n${voiceRevision(who)}`;
+    // 语气段（第二段）同样会在流式里带「-」、定稿后消失，键里也按同一条规则清掉，
+    // 否则文本没变、只有语气少了根连线，照样会重新合成一次。
+    return `${who}\n${stripDashes(emotion)}\n${glueWords(text)}\n${voiceRevision(who)}`;
 }
 
 function voiceAttrs(speaker, emotion, text, settled) {
@@ -1522,7 +1526,7 @@ async function fetchAudioOnce(segment, signal) {
 // 其余场合换成空格，免得 well-known 粘成一个词反而读错。破折号“——”是拖音，不动。
 function stripDashes(text) {
     return glueWords(text)
-        .replace(/[-‐‑－\u00ad\u200b-\u200d\ufeff]/g, ' ')
+        .replace(/[-\u2010\u2011\u2012\u2013\u2212\ufe58\ufe63\uff0d\u00ad\u200b-\u200d\ufeff]/g, ' ')
         .replace(/\s{2,}/g, ' ')
         .trim();
 }
