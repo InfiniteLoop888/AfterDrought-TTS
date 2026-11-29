@@ -1,5 +1,5 @@
 // 设置层：localStorage 的键名、默认设置、以及「读配置」的那一组纯函数。
-// 写入（commitSettings）和界面（paintControls）留在 index.js：它们要碰 DOM 和播放器。
+// 写入（commitSettings）和界面（paintControls）在 ui.js：它们要碰 DOM 和播放器。
 
 import { DEFAULT_VOICE_FORMAT, formatProblem } from './parse.js';
 
