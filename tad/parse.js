@@ -483,12 +483,10 @@ function speechProblems(text, mask, lines) {
         const quote = quoteHint(text, span);
         if (!next) {
             add(`对白 ${quote} 后面没有紧跟语音标签`);
-        } else if (!coreText(next.text).includes(span.core)) {
-            add(`对白 ${quote} 没有语音标签（标签里念的是别的内容）`);
-        } else if (next.translation) {
-            add(`标签跨越了旁白：${quote} 被合并进了后面那段的标签`);
-        } else {
-            add(`标签延迟了：${quote} 的标签排在旁白之后，应紧跟这句对白`);
+        } else if (coreText(next.text).includes(span.core)) {
+            // 文本对得上但归属不对才提示；文本对不上多半是语气词/译文差异，误报多，不提示。
+            if (next.translation) add(`标签跨越了旁白：${quote} 被合并进了后面那段的标签`);
+            else add(`标签延迟了：${quote} 的标签排在旁白之后，应紧跟这句对白`);
         }
     }
     return problems;
