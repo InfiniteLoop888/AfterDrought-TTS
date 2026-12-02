@@ -441,14 +441,34 @@ export async function refreshStatus() {
         node.className = 'tad-status';
         node.textContent = '检查中…';
     });
-    let text = '语音网关未就绪';
+    // 「连不上」和「网关自己报错」要分开说：前者是网络/隧道/跨域，后者带上网关给的原因，
+    // 不然一次 Breeze 失败也会显示成「网关未就绪」，看起来像整个网关挂了。
+    let text = '连不上语音网关（网络或隧道中断）';
     let ok = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
-        const response = await fetch(`${apiBase()}/health`, { headers: apiHeaders() });
-        if (!response.ok) throw new Error(String(response.status));
-        text = '语音网关在线';
-        ok = true;
-    } catch { /* 面板上显示未就绪 */ }
+        const response = await fetch(`${apiBase()}/health`, {
+            headers: apiHeaders(),
+            cache: 'no-store',
+            signal: controller.signal,
+        });
+        if (response.ok) {
+            text = '语音网关在线';
+            ok = true;
+        } else if (response.status === 401) {
+            text = '语音网关拒绝了口令（401）';
+        } else {
+            text = `语音网关报错（${response.status}）`;
+        }
+    } catch (error) {
+        text = error?.name === 'AbortError'
+            ? '语音网关 8 秒没有响应'
+            : '连不上语音网关（网络或隧道中断）';
+        console.warn('[tts-afterdrought] 检查语音网关', `${apiBase()}/health`, error);
+    } finally {
+        clearTimeout(timer);
+    }
     nodes.forEach((node) => {
         node.textContent = text;
         node.className = ok ? 'tad-status tad-status-ok' : 'tad-status tad-status-down';

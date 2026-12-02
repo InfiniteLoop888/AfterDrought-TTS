@@ -8,6 +8,21 @@ import { joinBlobs } from './audio.js';
 import { storeAudio } from './cache.js';
 import { runtime } from './state.js';
 const REQUEST_TIMEOUT_MS = 120000;
+// 公网入口在 Cloudflare 后面时，约 100 秒拿不到响应头就被换成一张 524 错误页，
+// 那张页面不带 CORS 头，浏览器只会给一个笼统的网络错误。所以在它之前自己先超时。
+const TUNNEL_REQUEST_MS = 95000;
+
+// 本机直连可以慢慢等；过隧道/公网的请求要赶在边缘掐断之前收手。
+function requestTimeout() {
+    const budget = playbackSettings().progressive ? 60000 : REQUEST_TIMEOUT_MS;
+    try {
+        const host = new URL(apiBase()).hostname.replace(/^\[|\]$/g, '');
+        const local = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+        return local ? budget : Math.min(budget, TUNNEL_REQUEST_MS);
+    } catch {
+        return budget;
+    }
+}
 
 export class SkipVoice extends Error {}
 
@@ -68,12 +83,17 @@ export async function fetchAudio(segment) {
             return await fetchAudioOnce(segment, signal);
         } catch (error) {
             if (error?.name === 'AbortError' || error instanceof SkipVoice) throw error;
-            lastError = error;
+            // 网关已经明说过原因（带状态码）时把那句话留着：后面某次重试可能连都没连上，
+            // 那时报「连不上」会把「Breeze 合成失败（500）」这种真正的错误盖掉。
+            if (error?.status || !lastError?.status) lastError = error;
             // 网关嫌太长：按标点切两半重来，拼好的整句照样按原 key 进缓存。
             const parts = tooLongError(error) && !segment.split ? halves(segment.text) : null;
             if (parts) return fetchSplitAudio(segment, parts);
-            // 只对网关抖动/排队类状态码退避重试，参数错误重试也没用。
-            if (!RETRY_STATUS.has(error?.status) || attempt === MAX_ATTEMPTS - 1) throw error;
+            // 网关抖动/排队（带状态码）要退避重试；一个字节都没收到（网络层，没有状态码）
+            // 多半是连接被对端掐断或隧道抖了一下，换条连接也该再试——浏览器不会替 POST 重试。
+            // 参数错误重试没用。
+            const retryable = error?.net === true || RETRY_STATUS.has(error?.status);
+            if (!retryable || attempt === MAX_ATTEMPTS - 1) throw lastError;
             await new Promise((resolve) => setTimeout(resolve, retryDelay(error, attempt)));
         }
     }
@@ -104,7 +124,7 @@ export async function fetchSplitAudio(segment, parts) {
 
 export async function fetchAudioOnce(segment, signal) {
     // 边生成边播时用户在等声音，超时给短一点；整段预生成可以多等。
-    const timeout = playbackSettings().progressive ? 60000 : REQUEST_TIMEOUT_MS;
+    const timeout = requestTimeout();
     const request = { requestId: newRequestId(), sessionId: sessionId() };
     const controller = new AbortController();
     const relay = () => controller.abort();
@@ -122,7 +142,8 @@ export async function fetchAudioOnce(segment, signal) {
     } catch (error) {
         if (timedOut) {
             cancelRemote([request]);
-            throw new Error(`语音网关 ${Math.round(timeout / 1000)} 秒没有返回`);
+            // 超时不是「网关不在」：要么合成引擎卡住，要么前面还有任务占着队。
+            throw new Error(`语音网关 ${Math.round(timeout / 1000)} 秒没有返回（引擎卡住或排队太长）`);
         }
         if (error?.name === 'AbortError') throw new DOMException('已取消', 'AbortError');
         throw error;
@@ -154,7 +175,15 @@ export async function requestAudio(segment, request, signal) {
         });
     } catch (error) {
         if (error?.name === 'AbortError') throw error;
-        throw new Error('语音网关未就绪');
+        // fetch 只在「一个字节都没收到」时才抛：DNS 挂了、连接被对端重置、隧道掉线，
+        // 或者响应没带 CORS 头（隧道/边缘自己的错误页就是这样）。
+        // 网关那边可能好好地在跑，所以只说「连不上」，别替它下「未就绪」的结论。
+        // 控制台的原始错误（Failed to fetch / net::ERR_* / CORS）才是真正的原因。
+        console.warn('[tts-afterdrought] 连不上语音网关', `${apiBase()}/v1/tts`, error);
+        const offline = new Error('连不上语音网关（网络或隧道中断）');
+        offline.net = true;
+        offline.cause = error;
+        throw offline;
     }
     const skipHeader = response.headers.get('x-tts-skip');
     const type = response.headers.get('content-type') || '';
