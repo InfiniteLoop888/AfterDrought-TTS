@@ -431,67 +431,6 @@ export function parseDialogueLines(source, options = {}) {
     return format.standard ? parseStandard(text, streaming, format) : parseFormat(text, format, streaming);
 }
 
-// ---------------------------------------------------------------------------
-// 语音段核对：标签和正文里的引号对不上时，分开报「漏标」「跨旁白合并」「延迟」。
-// 只看正文里实际出现的对白引号，不看标签内部；代码块和已解析区间都跳过。
-const QUOTE_SPANS = /“([^“”\n]{1,600})”|「([^「」\n]{1,600})」|『([^『』\n]{1,600})』|"([^"\n]{1,600})"/g;
-const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-
-function quoteSpans(text, mask) {
-    const spans = [];
-    QUOTE_SPANS.lastIndex = 0;
-    let match;
-    while ((match = QUOTE_SPANS.exec(text)) !== null) {
-        if (mask && mask[match.index]) continue;
-        const body = match[1] ?? match[2] ?? match[3] ?? match[4];
-        // HTML 属性/片段（class="x"）不当成对白；纯英文引号也不在这个扩展的范围里。
-        if (/[<>=]/.test(body) || !CJK.test(body)) continue;
-        const core = coreText(body);
-        if (!core) continue;
-        spans.push({ start: match.index, end: match.index + match[0].length, core });
-    }
-    return spans;
-}
-
-// 引号出现在句子中间多半是强调（他说“不”字），不是成段对白，不参与核对。
-function dialogueQuote(text, span) {
-    let at = span.start - 1;
-    while (at >= 0 && /[\s*_~]/.test(text[at])) at -= 1;
-    if (at < 0) return true;
-    return /[：:，,、；;。！？!?…—\-（(【\[「『>]/.test(text[at]);
-}
-
-function quoteHint(text, span) {
-    const quote = text.slice(span.start, span.end).replace(/\s+/g, ' ').trim();
-    return quote.length > 24 ? `${quote.slice(0, 24)}…` : quote;
-}
-
-function speechProblems(text, mask, lines) {
-    const problems = [];
-    // 整层一句标签都没有时不猜，免得把正文里所有引号都报成漏标。
-    if (!lines.length) return problems;
-    const seen = new Set();
-    const add = (message) => {
-        if (seen.has(message)) return;
-        seen.add(message);
-        problems.push(message);
-    };
-    for (const span of quoteSpans(text, mask)) {
-        if (!dialogueQuote(text, span)) continue;
-        if (lines.some((line) => span.start >= line.start && span.end <= line.end)) continue;
-        const next = lines.find((line) => line.start >= span.end);
-        const quote = quoteHint(text, span);
-        if (!next) {
-            add(`对白 ${quote} 后面没有紧跟语音标签`);
-        } else if (coreText(next.text).includes(span.core)) {
-            // 文本对得上但归属不对才提示；文本对不上多半是语气词/译文差异，误报多，不提示。
-            if (next.translation) add(`标签跨越了旁白：${quote} 被合并进了后面那段的标签`);
-            else add(`标签延迟了：${quote} 的标签排在旁白之后，应紧跟这句对白`);
-        }
-    }
-    return problems;
-}
-
 // 默认形状走这套：容忍各种引号变体、i-tts、全角竖线，坏了也尽量接回整句。
 function parseStandard(text, streaming, format) {
     const lines = [];
@@ -534,7 +473,6 @@ function parseStandard(text, streaming, format) {
     }
     if (opened > closed) problems.push(`有 ${opened - closed} 个语音标签没闭合，少了 </tts>`);
     problems.push(...tagShapeProblems(text, mask, lines, format, false));
-    problems.push(...speechProblems(text, mask, lines));
 
     return { lines, problems };
 }
@@ -562,7 +500,5 @@ function parseFormat(text, format, streaming) {
     }
     if (streaming) return { lines, problems: [] };
     problems.push(...tagShapeProblems(text, mask, lines, format, true));
-    // 自由格式同样按语音段核对；自定义模板的引号规则不同，不在这里猜。
-    if (format.free) problems.push(...speechProblems(text, mask, lines));
     return { lines, problems };
 }
