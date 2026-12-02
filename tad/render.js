@@ -150,8 +150,8 @@ export function reportDialogueProblems(problems) {
     if (text === lastProblemText && Date.now() - lastProblemAt < 60000) return;
     lastProblemAt = Date.now();
     lastProblemText = text;
-    console.info('[AfterDrought TTS] 未识别的语音标记：', unique);
-    notify('warning', `有语音标记没认出来：${text}`);
+    console.info('[AfterDrought TTS] 语音标记问题：', unique);
+    notify('warning', `语音标记有问题：${text}`);
 }
 
 export function lineVoiceHtml(line) {
