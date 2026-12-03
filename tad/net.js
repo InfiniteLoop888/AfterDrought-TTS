@@ -43,7 +43,9 @@ export function newRequestId() {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+// 409：合成引擎单并发，正在跑别人的任务（网关会带 Retry-After: 2）；等一下就轮到，
+// 重试比直接弹错更合理。
+const RETRY_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504]);
 const MAX_ATTEMPTS = 3;
 
 // ---------- 长句兜底 ----------
