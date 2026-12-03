@@ -943,7 +943,8 @@ function openSheet() {
     overlay.hidden = false;
     sheetOpenedAt = performance.now();
     overlay.querySelector('.tad-sheet-body')?.scrollTo?.({ top: 0 });
-    refreshStatus();
+    // 不在这里探 /health：开一次面板就探一次太浪费，网关还得跟着探一次 Breeze。
+    // 状态沿用上次结果（挂载时查过），想刷新就点「检查连接」。
     refreshCacheCount();
     renderRegexLists();
     loadGatewayCharacters();
