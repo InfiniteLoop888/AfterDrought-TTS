@@ -1,4 +1,4 @@
-        // 界面层：设置面板的全部页签、悬浮窗与抽屉、缓存目录的导入导出。
+// 界面层：设置面板的全部页签、悬浮窗与抽屉、缓存目录的导入导出。
 // 这一层只负责把设置读写到 DOM 上；正文怎么画在 draw.js，气泡被点了之后做什么在 menu.js。
 
 import { DEFAULT_VOICE_FORMAT, formatProblem } from './parse.js';
