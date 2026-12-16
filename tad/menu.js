@@ -106,6 +106,9 @@ export function bindBubbleMenu() {
         if (btn) playFromNode(btn);
     });
     document.addEventListener('click', (event) => {
+        // 长按开菜单后抬指补发的 click 先到这个监听，早于后面吞 click 的拦截；
+        // 它与 suppressUntil 指向同一次手势，别让它把刚开的菜单关掉。
+        if (Date.now() < suppressUntil) return;
         if (!menu.hidden && !menu.contains(event.target)) closeMenu();
     });
     document.addEventListener('contextmenu', (event) => {
