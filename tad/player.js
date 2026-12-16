@@ -335,10 +335,13 @@ export function revealNode(node) {
 
 export async function playBubble(btn) {
     const key = btn?.dataset.key;
+    // 取地址前先认下这次朗读的取消阀与播放期代次：await 回来时它们可能已被 stopPlayback 换新。
+    const generation = runtime.speechAbort.signal;
+    const tokenBefore = playToken;
     // 播放地址只从 runtime.memory 取；刷新后、或这句被 LRU 收回时，由 ensureCachedUrl 从 IndexedDB 取回来。
     let url = touchMemory(key);
     if (!url) url = await ensureCachedUrl(key);
-    if (!url) return;
+    if (generation.aborted || tokenBefore !== playToken || !url) return;
     // 点正在播的这句 → 暂停；点暂停的这句 → 接着播，不再从头开始。
     if (runtime.engine.currentKey === key && !runtime.engine.paused) {
         pauseCurrent();
