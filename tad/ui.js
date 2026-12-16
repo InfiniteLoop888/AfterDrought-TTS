@@ -344,13 +344,21 @@ async function importCache() {
     }
     try {
     let imported = 0;
+    let skipped = 0;
+    let manifestNote = '';
     const seen = new Set();
+    let manifest = null;
     try {
         const manifestHandle = await folderHandle.getFileHandle('afterdrought-tts.json');
         const manifestFile = await manifestHandle.getFile();
-        const manifest = JSON.parse(await manifestFile.text());
-        for (const item of manifest.items || []) {
-            if (!item?.file || !item.key) continue;
+        manifest = JSON.parse(await manifestFile.text());
+    } catch (error) {
+        // 没有清单是 README.md:49 明写的降级；其它读/解析失败要如实报出来。
+        if (error?.name !== 'NotFoundError') manifestNote = `清单读取失败（${error?.message || '不可读'}），已按文件名扫回`;
+    }
+    for (const item of manifest?.items || []) {
+        if (!item?.file || !item.key) { skipped += 1; continue; }
+        try {
             const handle = await folderHandle.getFileHandle(item.file);
             const file = await handle.getFile();
             await audioStore.put({
@@ -366,8 +374,11 @@ async function importCache() {
             rememberCachedStat(item.key, file.size);
             seen.add(item.file);
             imported += 1;
+        } catch (error) {
+            skipped += 1;
+            console.warn('[tts-afterdrought] 清单条目导入失败，改按文件名扫回', item.file, error);
         }
-    } catch { /* 没有清单时继续按文件名导入 */ }
+    }
     // 文件名：[角色]_[情绪]_台词_哈希.ext；旧版没有情绪那一段，两种都认。
     const fileRe = /^\[(.*?)\]_(?:\[(.*?)\]_)?(.*)_([a-f0-9]{8,})\.([a-z0-9]{2,5})$/i;
     const oldRe = /^(.*?)_(.*)_([a-f0-9]{8,})\.([a-z0-9]{2,5})$/i;
@@ -406,7 +417,12 @@ async function importCache() {
     if (imported) await pruneAudioStore();
     paintCachedStatus();
     refreshCacheCount();
-    cacheNote(imported ? `已导入 ${imported} 条语音` : '目录里没有可导入的语音', imported ? 'success' : 'warning');
+    const problems = [
+        skipped ? `清单跳过 ${skipped} 条` : '',
+        manifestNote,
+    ].filter(Boolean).join('；');
+    const text = `${imported ? `已导入 ${imported} 条语音` : '目录里没有可导入的语音'}${problems ? `（${problems}）` : ''}`;
+    cacheNote(text, imported && !problems ? 'success' : 'warning');
     } catch (error) {
         cacheNote(error?.message || '导入失败', 'error');
     }
