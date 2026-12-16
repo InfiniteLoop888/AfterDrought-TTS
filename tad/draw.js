@@ -6,7 +6,7 @@ import { parseDialogueLines } from './parse.js';
 import { waveMarks } from './mark.js';
 import { chatContext } from './chat.js';
 import { gatewayCharacters, canonicalSpeaker } from './roster.js';
-import { notify } from './notify.js';
+import { notify, applyRegexFilters } from './notify.js';
 import { buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInner } from './voice.js';
 import { VOICE_NODE, releaseVoiceNode, dropSpoken, voiceDisplayOf, markSpeech, lineVoiceHtml } from './render.js';
 import { looksLikeVoice } from './detect.js';
@@ -172,9 +172,12 @@ function installFormatterHooks() {
     const before = stage.BEFORE_REGEX || 'BEFORE_REGEX';
     const after = stage.AFTER_MARKDOWN || null;
     formatter.addHook((text, meta) => {
-        if (typeof text !== 'string' || !hookApplies(meta) || !looksLikeVoice(text)) return text;
-        const marked = markSpeech(text, replyStreaming());
-        if (!marked) return text;
+        if (typeof text !== 'string' || !hookApplies(meta)) return text;
+        // 抽对白之前按顺序替换一次：markSpeech 会立刻 parseDialogueLines，之后不再过滤。
+        const filtered = applyRegexFilters(text);
+        if (!looksLikeVoice(filtered)) return filtered;
+        const marked = markSpeech(filtered, replyStreaming());
+        if (!marked) return filtered;
         hookControls.set(Number(meta.messageId), marked.controls);
         // 没有 Markdown 之后的阶段就把控件直接插在这里，标记等不到换回来的时机。
         return after ? marked.text : waveMarks(marked.text, marked.controls, reportDroppedBubble);
@@ -397,7 +400,8 @@ function patchMesText(text, id, chat) {
     if ((rendered === 'patch' || rendered === 'miss')
         && Number(text.dataset.tadLen) === text.textContent.length) return result;
     const entry = Number.isInteger(id) ? chat?.[id] : null;
-    const raw = rawOf(entry);
+    // 退回路径同样只在抽对白前替换一次：lines 的区间按过滤后的 raw 算。
+    const raw = applyRegexFilters(rawOf(entry));
     if (!looksLikeVoice(raw)) return result;
     const { lines } = parseDialogueLines(raw, { format: voiceFormat() });
     if (!lines.length) return result;
