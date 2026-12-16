@@ -50,6 +50,15 @@ export async function playUrl(url, key = '', effect = '') {
     // 播到它就说明这句还在用：把淘汰顺序往后挪一位。
     touchCacheTime(key);
     let handled = false;
+    // 上一句走 <audio> 兜底时会留在 runtime.audio；audio.js:307 的 stop() 不管它。
+    // handled 要到 audio.js:338-344 的 begin Promise 播完才返回，故在起播前
+    // 按 stopPlayback:32-35 同一口径 pause 并清 null，补上成功分支缺的停旧句。
+    // drainAutoplay 不递增 playToken：这里 pause 旧句会让旧 playBubble 的收尾
+    // markPlayed/hidePlayer 盖掉刚 showPlayer 的新播放条（C-40/C-47 同族，待人工），故该链沿用基线。
+    if (runtime.audio && !draining) {
+        runtime.audio.pause();
+        runtime.audio = null;
+    }
     try {
         handled = await runtime.engine.play(url, key || url, { effect: effectsEnabled() ? effect : '' });
     } catch {
