@@ -103,6 +103,12 @@ export function touchCacheTime(key) {
     touchedCache.add(key);
     if (!cacheTouchTimer) cacheTouchTimer = setTimeout(flushCacheTouch, 5000);
 }
+// 整库被清空时，攒着还没写的时间戳也一并作废：别再对着空库刷一次 touchMany。
+export function discardCacheTouch() {
+    if (cacheTouchTimer) clearTimeout(cacheTouchTimer);
+    cacheTouchTimer = 0;
+    touchedCache.clear();
+}
 
 // 刷新后 runtime.memory 是空的，先把「哪些 key 本机有缓存、各占多少」读出来：
 // 前者用来画声波，后者是缓存账目的初值。

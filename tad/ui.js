@@ -8,7 +8,7 @@ import { loadGatewayCharacters } from './roster.js';
 import { loadEmotionNames, dialoguePrompt, applyDialoguePrompt } from './prompt.js';
 import { notify } from './notify.js';
 import { bubbleKey } from './voice.js';
-import { rememberCachedStat, pruneAudioStore } from './cache.js';
+import { rememberCachedStat, pruneAudioStore, discardCacheTouch } from './cache.js';
 import { VOICE_NODE, paintCachedStatus } from './render.js';
 import { mountFullButtons } from './feed.js';
 import { stopPlayback, togglePause, stepPlay, bindPlayerBar } from './player.js';
@@ -422,7 +422,7 @@ async function clearAudioCache() {
     runtime.cacheSizes.clear();
     runtime.cacheStats.count = 0;
     runtime.cacheStats.bytes = 0;
-    touchedCache.clear();
+    discardCacheTouch();
     runtime.playedKeys.clear();
     // 内存里的 blob URL 已经失效，气泡要退回「未生成」状态，否则点开是坏链接。
     document.querySelectorAll(`#chat ${VOICE_NODE}`).forEach((node) => {
