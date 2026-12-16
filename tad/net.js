@@ -54,6 +54,8 @@ const TOO_LONG_CODES = new Set(['input_too_long', 'text_too_long', 'max_characte
 const TOO_LONG_WORDS = /(?:too (?:long|large)|exceed\w*\s+(?:the\s+)?(?:max\w*|length|limit)|长度超|太长|过长|字数超|超过.{0,6}(?:字|字符|长度))/i;
 
 export function tooLongError(error) {
+    // 本地计时器抛的超时不是网关嫌文本长：文案里的「排队太长」别拿去切段。
+    if (error?.localTimeout) return false;
     const status = Number(error?.status) || 0;
     if (status && status !== 400 && status !== 413 && status !== 422) return false;
     if (TOO_LONG_CODES.has(String(error?.code || '').toLowerCase())) return true;
@@ -145,7 +147,10 @@ export async function fetchAudioOnce(segment, signal) {
         if (timedOut) {
             cancelRemote([request]);
             // 超时不是「网关不在」：要么合成引擎卡住，要么前面还有任务占着队。
-            throw new Error(`语音网关 ${Math.round(timeout / 1000)} 秒没有返回（引擎卡住或排队太长）`);
+            const timeoutError = new Error(`语音网关 ${Math.round(timeout / 1000)} 秒没有返回（引擎卡住或排队太长）`);
+            // 打上本地超时标记：文案里的「排队太长」不该被 tooLongError 当成网关嫌文本长。
+            timeoutError.localTimeout = true;
+            throw timeoutError;
         }
         if (error?.name === 'AbortError') throw new DOMException('已取消', 'AbortError');
         throw error;
