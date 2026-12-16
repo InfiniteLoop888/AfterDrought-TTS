@@ -328,6 +328,7 @@ export class VoiceEngine {
                     new Promise((resolve) => setTimeout(resolve, 150)),
                 ]);
             } catch { /* 交给下面的状态判断 */ }
+            if (seq !== this.sequence) return true;
             if (ctx.state !== 'running') {
                 this.needsGesture = true;
                 return false;
