@@ -177,7 +177,11 @@ export function paintPlayerInfo(track) {
 export function showPlayer(track) {
     if (track) liveTrack = track;
     if (!liveTrack) return;
-    const index = playList.indexOf(liveTrack);
+    // playList 的项与 liveTrack 常是两次 trackOf 产出的不同对象，indexOf 按对象身份定位会落空。
+    // 有 node 时按 node 身份认这一句（同楼重复台词各有各的 node），无 node 仍按身份与 key 回退。
+    const index = liveTrack.node
+        ? playList.findIndex((item) => item.node === liveTrack.node)
+        : playList.indexOf(liveTrack);
     playPos = index >= 0 ? index : playList.findIndex((item) => item.key === liveTrack.key);
     progressNodes = trackNodes(liveTrack);
     const bar = playerBarNode();
