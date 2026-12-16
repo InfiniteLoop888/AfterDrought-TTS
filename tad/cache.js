@@ -211,6 +211,8 @@ export async function storeAudio(segment, blob) {
     if (previous && previous !== url) URL.revokeObjectURL(previous);
     rememberMemory(segment.key, url);
     runtime.engine.setBlob(segment.key, blob);
+    // 换 key 时 forgetVoice 已清掉这句的 pending：在途结果没人引用，别把旧 key 写进库。
+    if (!runtime.pending.has(segment.key)) return url;
     const record = {
         key: segment.key,
         blob,
