@@ -307,18 +307,30 @@ export function enqueueSegment(segment) {
     }
     runtime.pending.add(key);
     markQueued(key);
-    runtime.genQueue.push(segment);
     if (!segment.fresh) {
         // 和 ensureCachedUrl 走同一条路：同一句并发取回时只建一个 blob URL，不会有孤儿 URL 漏着不释放。
+        // 先等取回结果再决定这段进不进 genQueue：命中就不必让 pump() 白发一次网关请求。
         ensureCachedUrl(key).then((url) => {
-            if (generation.aborted || !url || !runtime.pending.has(key)) return;
-            const index = runtime.genQueue.findIndex((item) => item.key === key);
-            if (index >= 0) runtime.genQueue.splice(index, 1);
-            runtime.pending.delete(key);
-            markReady(key, url);
-            considerDrain();
-        }).catch(() => { /* 没有持久缓存就继续向网关请求 */ });
+            if (generation.aborted) return;
+            if (url && runtime.pending.has(key)) {
+                const index = runtime.genQueue.findIndex((item) => item.key === key);
+                if (index >= 0) runtime.genQueue.splice(index, 1);
+                runtime.pending.delete(key);
+                markReady(key, url);
+                considerDrain();
+            } else if (runtime.pending.has(key)) {
+                runtime.genQueue.push(segment);
+            }
+            pump();
+        }).catch(() => {
+            // 没有持久缓存就继续向网关请求。
+            if (!generation.aborted && runtime.pending.has(key)
+                && !runtime.genQueue.some((item) => item.key === key)) runtime.genQueue.push(segment);
+            pump();
+        });
+        return;
     }
+    runtime.genQueue.push(segment);
     pump();
 }
 
