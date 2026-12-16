@@ -24,6 +24,13 @@ export function safeFilePart(value) {
 }
 
 export async function shortHash(text) {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
-    return [...new Uint8Array(digest)].slice(0, 4).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    const data = new TextEncoder().encode(String(text));
+    if (globalThis.crypto?.subtle?.digest) {
+        const digest = await globalThis.crypto.subtle.digest('SHA-256', data);
+        return [...new Uint8Array(digest)].slice(0, 4).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+    // 非安全上下文没有 crypto.subtle：退回确定性的 32 位非加密哈希，仍是 8 位小写 hex。
+    let hash = 0x811c9dc5;
+    for (const byte of data) hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+    return hash.toString(16).padStart(8, '0');
 }
