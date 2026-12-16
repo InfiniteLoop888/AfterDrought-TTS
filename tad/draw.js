@@ -11,7 +11,7 @@ import { buildBubbleHtml, buildLineHtml, spokenColor, presentDialogue, lineIsInn
 import { VOICE_NODE, releaseVoiceNode, dropSpoken, voiceDisplayOf, markSpeech, lineVoiceHtml } from './render.js';
 import { looksLikeVoice } from './detect.js';
 import { generating, replyStreaming, mountFullButtons, queueLastPending, queueStreamStable } from './feed.js';
-import { enabled, compatMode, compatSince, skipRewrite, renderMode, voiceFormat } from './settings.js';
+import { enabled, compatMode, compatSince, skipRewrite, renderMode, voiceFormat, emotionTextMode } from './settings.js';
 import { escapeHtmlAttr, htmlToNodes } from './text.js';
 
 // 扫描的定时器和重入闸：正文一直在变（流式输出、别的扩展插节点），全楼重画也只该有一个在跑。
@@ -24,17 +24,22 @@ function recastVoiceNode(node, mode) {
     if (!node.dataset.voiceName || !mode || kind === mode) return;
     const name = node.dataset.voiceName;
     const emotion = node.dataset.voiceEmotion || 'default';
+    // 标记词只决定播放音效，不写进 data-voice-emotion；换形态要按 data-effect 复原成带标记词的情绪串，
+    // 否则重建节点丢掉 data-effect 与（电话）/（心声）文案（键仍由剥后情绪算）。
+    // 语气描述模式下 splitEmotion 原样返回：反译会把标记词混进缓存键与网关情绪，沿用基线降级。
+    const effectWord = emotionTextMode() ? '' : (node.dataset.effect === 'phone' ? '电话' : (node.dataset.effect === 'inner' ? '心声' : ''));
+    const fullEmotion = effectWord ? `${effectWord}·${emotion}` : emotion;
     const text = node.dataset.text || '';
     const inner = node.dataset.inner === '1';
     const settled = node.dataset.settled !== '0';
     const display = voiceDisplayOf(node);
     if (mode === 'line') {
         const spoken = node.previousElementSibling?.dataset?.tad === 'spoken' ? node.previousElementSibling : null;
-        node.replaceWith(htmlToNodes(buildLineHtml(name, emotion, text, settled, { display, inner })));
+        node.replaceWith(htmlToNodes(buildLineHtml(name, fullEmotion, text, settled, { display, inner })));
         dropSpoken(spoken);
         return;
     }
-    node.replaceWith(htmlToNodes(`${spokenColor(escapeHtmlAttr(display), inner)} ${buildBubbleHtml(name, emotion, text, settled, inner)}`));
+    node.replaceWith(htmlToNodes(`${spokenColor(escapeHtmlAttr(display), inner)} ${buildBubbleHtml(name, fullEmotion, text, settled, inner)}`));
 }
 
 function recastVoices(mode) {
