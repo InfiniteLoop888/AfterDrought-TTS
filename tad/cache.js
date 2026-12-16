@@ -211,7 +211,7 @@ export async function storeAudio(segment, blob) {
     if (previous && previous !== url) URL.revokeObjectURL(previous);
     rememberMemory(segment.key, url);
     runtime.engine.setBlob(segment.key, blob);
-    audioStore.put({
+    const record = {
         key: segment.key,
         blob,
         speaker: segment.speaker,
@@ -219,17 +219,27 @@ export async function storeAudio(segment, blob) {
         effect: segment.effect || '',
         text: segment.text,
         timestamp: Date.now(),
-    }).then(() => {
+    };
+    audioStore.put(record).then(() => {
         rememberCachedStat(segment.key, blob.size);
         hooks.refreshCacheCount();
         pruneAudioStore();
     }).catch(async (error) => {
-        if (error?.name === 'QuotaExceededError') {
-            const removed = await pruneAudioStore(true);
+        if (error?.name !== 'QuotaExceededError') return;
+        const removed = await pruneAudioStore(true);
+        // 配额满按 README.md:49 / CONTEXT.md:64 的「先清理再重试」再落一次；只重试一次，不再循环。
+        try {
+            await audioStore.put(record);
+        } catch {
             notify('warning', removed
                 ? `缓存已满，清理了 ${removed} 条旧语音`
                 : '浏览器存储已满，本次语音没有写入缓存');
+            return;
         }
+        rememberCachedStat(segment.key, blob.size);
+        hooks.refreshCacheCount();
+        if (removed) notify('warning', `缓存已满，清理了 ${removed} 条旧语音`);
+        pruneAudioStore();
     });
     return url;
 }
