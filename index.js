@@ -98,7 +98,7 @@ function init() {
     });
     // 关页面/切后台被杀时，网关那边的合成任务还挂着。走 keepalive 一起撤掉。
     window.addEventListener('pagehide', () => {
-        const stale = [...inflightRequests.values()];
+        const stale = [...runtime.inflightRequests.values()];
         runtime.inflightRequests.clear();
         cancelRemote(stale);
         runtime.speechAbort.abort();
